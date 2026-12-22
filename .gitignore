@@ -38,3 +38,6 @@ Thumbs.db
 # Google API credentials (never commit)
 google_credentials.json
 token.json
+
+# SerpApi response cache for find_urls.py (rebuildable; saves search quota)
+data/.serpapi_cache.json
