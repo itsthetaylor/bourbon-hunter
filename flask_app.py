@@ -79,6 +79,11 @@ URL_FIELDS = [
     ("bbb_url",          "Bottle Blue Book", pipeline.get_price_bbb),
     ("barrel_tap_url",   "The Barrel Tap",   pipeline.get_price_barrel_tap),
     ("keg_n_bottle_url", "Keg N Bottle",     pipeline.get_price_keg_n_bottle),
+    ("flask_fine_wines_url", "Flask Fine Wines",   pipeline.get_price_flask_fine_wines),
+    ("seelbachs_url",        "Seelbach's",         pipeline.get_price_seelbachs),
+    ("whisky_exchange_url",  "The Whisky Exchange", pipeline.get_price_whisky_exchange),
+    ("whiskybase_url",       "Whiskybase",         pipeline.get_price_whiskybase),
+    ("wine_searcher_url",    "Wine-Searcher",      pipeline.get_price_wine_searcher),
 ]
 URL_KEYS       = [k for k, _, _ in URL_FIELDS]
 URL_LABELS     = [(k, label) for k, label, _ in URL_FIELDS]

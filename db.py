@@ -78,7 +78,12 @@ CREATE TABLE IF NOT EXISTS bottles (
     -- order identical to prod's.
     category         TEXT NOT NULL DEFAULT 'bourbon'
                      CHECK (category IN ('bourbon','spirit','wine')),
-    volume_ml        INTEGER NOT NULL DEFAULT 750
+    volume_ml        INTEGER NOT NULL DEFAULT 750,
+    flask_fine_wines_url TEXT,
+    seelbachs_url        TEXT,
+    whisky_exchange_url  TEXT,
+    whiskybase_url       TEXT,
+    wine_searcher_url    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS price_history (
@@ -94,7 +99,12 @@ CREATE TABLE IF NOT EXISTS price_history (
     msrp               DOUBLE PRECISION,
     paid               DOUBLE PRECISION,
     gain_loss_dollar   DOUBLE PRECISION,
-    gain_loss_pct      DOUBLE PRECISION
+    gain_loss_pct      DOUBLE PRECISION,
+    flask_fine_wines_price DOUBLE PRECISION,
+    seelbachs_price        DOUBLE PRECISION,
+    whisky_exchange_price  DOUBLE PRECISION,
+    whiskybase_price       DOUBLE PRECISION,
+    wine_searcher_price    DOUBLE PRECISION
 );
 """
 
@@ -107,6 +117,18 @@ CREATE TABLE IF NOT EXISTS price_history (
 PG_MIGRATIONS_SQL = """
 ALTER TABLE bottles ADD COLUMN IF NOT EXISTS category  TEXT    NOT NULL DEFAULT 'bourbon';
 ALTER TABLE bottles ADD COLUMN IF NOT EXISTS volume_ml INTEGER NOT NULL DEFAULT 750;
+
+-- Price sources 5-9 (URL per bottle, USD-converted price per snapshot).
+ALTER TABLE bottles ADD COLUMN IF NOT EXISTS flask_fine_wines_url TEXT;
+ALTER TABLE bottles ADD COLUMN IF NOT EXISTS seelbachs_url        TEXT;
+ALTER TABLE bottles ADD COLUMN IF NOT EXISTS whisky_exchange_url  TEXT;
+ALTER TABLE bottles ADD COLUMN IF NOT EXISTS whiskybase_url       TEXT;
+ALTER TABLE bottles ADD COLUMN IF NOT EXISTS wine_searcher_url    TEXT;
+ALTER TABLE price_history ADD COLUMN IF NOT EXISTS flask_fine_wines_price DOUBLE PRECISION;
+ALTER TABLE price_history ADD COLUMN IF NOT EXISTS seelbachs_price        DOUBLE PRECISION;
+ALTER TABLE price_history ADD COLUMN IF NOT EXISTS whisky_exchange_price  DOUBLE PRECISION;
+ALTER TABLE price_history ADD COLUMN IF NOT EXISTS whiskybase_price       DOUBLE PRECISION;
+ALTER TABLE price_history ADD COLUMN IF NOT EXISTS wine_searcher_price    DOUBLE PRECISION;
 
 DO $$
 BEGIN
@@ -127,9 +149,17 @@ CATEGORIES = ("bourbon", "spirit", "wine")
 DEFAULT_CATEGORY = "bourbon"
 DEFAULT_VOLUME_ML = 750
 
+# Price-source column stems, in pipeline order. Each stem has a bottles.<stem>_url
+# and a price_history.<stem>_price column.
+SOURCE_KEYS = (
+    "wooden_cork", "bbb", "barrel_tap", "keg_n_bottle",
+    "flask_fine_wines", "seelbachs", "whisky_exchange", "whiskybase", "wine_searcher",
+)
+URL_COLS = tuple(f"{k}_url" for k in SOURCE_KEYS)
+PRICE_COLS = tuple(f"{k}_price" for k in SOURCE_KEYS)
+
 _MONEY_COLS = {"paid", "msrp", "sale_price"}
-_UPDATABLE = _MONEY_COLS | {
-    "wooden_cork_url", "bbb_url", "barrel_tap_url", "keg_n_bottle_url",
+_UPDATABLE = _MONEY_COLS | set(URL_COLS) | {
     "product_key", "name", "proof", "batch", "bottle_code", "date_acquired",
     "category", "volume_ml",
 }
@@ -223,10 +253,7 @@ def _bottle_dict(row):
         "sale_price":       _money(row["sale_price"]),
         "date_acquired":    _str(row["date_acquired"]),
         "date_resolved":    _str(row["date_resolved"]),
-        "wooden_cork_url":  _str(row["wooden_cork_url"]),
-        "bbb_url":          _str(row["bbb_url"]),
-        "barrel_tap_url":   _str(row["barrel_tap_url"]),
-        "keg_n_bottle_url": _str(row["keg_n_bottle_url"]),
+        **{col: _str(row.get(col)) for col in URL_COLS},
         "category":         normalize_category(row.get("category")),
         "volume_ml":        normalize_volume_ml(row.get("volume_ml")),
     }
@@ -236,10 +263,7 @@ def _history_dict(row):
     return {
         "timestamp":          _str(row["timestamp"]),
         "bottle_id":          _str(row["bottle_id"]),
-        "wooden_cork_price":  _money(row["wooden_cork_price"]),
-        "bbb_price":          _money(row["bbb_price"]),
-        "barrel_tap_price":   _money(row["barrel_tap_price"]),
-        "keg_n_bottle_price": _money(row["keg_n_bottle_price"]),
+        **{col: _money(row.get(col)) for col in PRICE_COLS},
         "market_value":       _money(row["market_value"]),
         "sources_count":      _str(row["sources_count"]),
         "msrp":               _money(row["msrp"]),
@@ -499,25 +523,29 @@ def get_bottle_ids():
 # Bottle writes — PER-USER (required user_id)
 # --------------------------------------------------------------------------- #
 
-def append_price_history(*, timestamp, bottle_id,
-                         wooden_cork_price=None, bbb_price=None,
-                         barrel_tap_price=None, keg_n_bottle_price=None,
+def append_price_history(*, timestamp, bottle_id, prices=None,
                          market_value=None, sources_count=None,
                          msrp=None, paid=None,
                          gain_loss_dollar=None, gain_loss_pct=None):
-    """Insert one price snapshot (pipeline; keyed to a bottle, owner-agnostic)."""
+    """Insert one price snapshot (pipeline; keyed to a bottle, owner-agnostic).
+
+    `prices` maps a PRICE_COLS column (e.g. "bbb_price") to its USD value;
+    missing sources are written as NULL."""
+    prices = prices or {}
+    unknown = set(prices) - set(PRICE_COLS)
+    if unknown:
+        raise ValueError(f"unknown price columns: {sorted(unknown)}")
+    cols = ['"timestamp"', "bottle_id", *PRICE_COLS, "market_value", "sources_count",
+            "msrp", "paid", "gain_loss_dollar", "gain_loss_pct"]
+    vals = [timestamp, bottle_id, *(prices.get(c) for c in PRICE_COLS), market_value,
+            sources_count, msrp, paid, gain_loss_dollar, gain_loss_pct]
     conn = connect()
     try:
         with conn.cursor() as cur:
             cur.execute(
-                'INSERT INTO price_history ('
-                '"timestamp", bottle_id, wooden_cork_price, bbb_price, barrel_tap_price, '
-                'keg_n_bottle_price, market_value, sources_count, msrp, paid, '
-                'gain_loss_dollar, gain_loss_pct) '
-                'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
-                (timestamp, bottle_id, wooden_cork_price, bbb_price, barrel_tap_price,
-                 keg_n_bottle_price, market_value, sources_count, msrp, paid,
-                 gain_loss_dollar, gain_loss_pct),
+                f"INSERT INTO price_history ({', '.join(cols)}) "
+                f"VALUES ({', '.join(['%s'] * len(cols))})",
+                vals,
             )
         conn.commit()
     finally:
