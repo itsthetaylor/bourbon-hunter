@@ -83,7 +83,10 @@ CREATE TABLE IF NOT EXISTS bottles (
     seelbachs_url        TEXT,
     whisky_exchange_url  TEXT,
     whiskybase_url       TEXT,
-    wine_searcher_url    TEXT
+    wine_searcher_url    TEXT,
+    -- Store-pick multiplier override. NULL = automatic (pipeline applies its
+    -- default premium when the name marks a store pick); 1.0 = no premium.
+    pick_premium         DOUBLE PRECISION
 );
 
 CREATE TABLE IF NOT EXISTS price_history (
@@ -104,7 +107,11 @@ CREATE TABLE IF NOT EXISTS price_history (
     seelbachs_price        DOUBLE PRECISION,
     whisky_exchange_price  DOUBLE PRECISION,
     whiskybase_price       DOUBLE PRECISION,
-    wine_searcher_price    DOUBLE PRECISION
+    wine_searcher_price    DOUBLE PRECISION,
+    -- market_value x pick_premium for a store pick; NULL otherwise. An
+    -- estimate, kept apart so market_value stays the plain median.
+    estimated_value        DOUBLE PRECISION,
+    pick_premium           DOUBLE PRECISION
 );
 """
 
@@ -129,6 +136,11 @@ ALTER TABLE price_history ADD COLUMN IF NOT EXISTS seelbachs_price        DOUBLE
 ALTER TABLE price_history ADD COLUMN IF NOT EXISTS whisky_exchange_price  DOUBLE PRECISION;
 ALTER TABLE price_history ADD COLUMN IF NOT EXISTS whiskybase_price       DOUBLE PRECISION;
 ALTER TABLE price_history ADD COLUMN IF NOT EXISTS wine_searcher_price    DOUBLE PRECISION;
+
+-- Store-pick premium.
+ALTER TABLE bottles       ADD COLUMN IF NOT EXISTS pick_premium    DOUBLE PRECISION;
+ALTER TABLE price_history ADD COLUMN IF NOT EXISTS estimated_value DOUBLE PRECISION;
+ALTER TABLE price_history ADD COLUMN IF NOT EXISTS pick_premium    DOUBLE PRECISION;
 
 DO $$
 BEGIN
@@ -161,7 +173,7 @@ PRICE_COLS = tuple(f"{k}_price" for k in SOURCE_KEYS)
 _MONEY_COLS = {"paid", "msrp", "sale_price"}
 _UPDATABLE = _MONEY_COLS | set(URL_COLS) | {
     "product_key", "name", "proof", "batch", "bottle_code", "date_acquired",
-    "category", "volume_ml",
+    "category", "volume_ml", "pick_premium",
 }
 
 
@@ -236,6 +248,23 @@ def _str(v):
     return "" if v is None else str(v)
 
 
+def _num(v):
+    """A multiplier as text: 1.2 -> "1.2", None -> ""."""
+    return "" if v is None else f"{float(v):g}"
+
+
+def normalize_pick_premium(v):
+    """Form value -> multiplier or None. Blank -> None (automatic). Raises
+    ValueError for anything that is not a positive number."""
+    s = (str(v).strip() if v is not None else "")
+    if s == "":
+        return None
+    n = float(s)
+    if not n > 0:
+        raise ValueError(f"pick_premium must be a positive number, got {v!r}")
+    return n
+
+
 def _bottle_dict(row):
     return {
         "bottle_id":        _str(row["bottle_id"]),
@@ -256,6 +285,7 @@ def _bottle_dict(row):
         **{col: _str(row.get(col)) for col in URL_COLS},
         "category":         normalize_category(row.get("category")),
         "volume_ml":        normalize_volume_ml(row.get("volume_ml")),
+        "pick_premium":     _num(row.get("pick_premium")),
     }
 
 
@@ -264,6 +294,8 @@ def _history_dict(row):
         "timestamp":          _str(row["timestamp"]),
         "bottle_id":          _str(row["bottle_id"]),
         **{col: _money(row.get(col)) for col in PRICE_COLS},
+        "estimated_value":    _money(row.get("estimated_value")),
+        "pick_premium":       _num(row.get("pick_premium")),
         "market_value":       _money(row["market_value"]),
         "sources_count":      _str(row["sources_count"]),
         "msrp":               _money(row["msrp"]),
@@ -525,6 +557,7 @@ def get_bottle_ids():
 
 def append_price_history(*, timestamp, bottle_id, prices=None,
                          market_value=None, sources_count=None,
+                         estimated_value=None, pick_premium=None,
                          msrp=None, paid=None,
                          gain_loss_dollar=None, gain_loss_pct=None):
     """Insert one price snapshot (pipeline; keyed to a bottle, owner-agnostic).
@@ -536,9 +569,11 @@ def append_price_history(*, timestamp, bottle_id, prices=None,
     if unknown:
         raise ValueError(f"unknown price columns: {sorted(unknown)}")
     cols = ['"timestamp"', "bottle_id", *PRICE_COLS, "market_value", "sources_count",
-            "msrp", "paid", "gain_loss_dollar", "gain_loss_pct"]
+            "msrp", "paid", "gain_loss_dollar", "gain_loss_pct",
+            "estimated_value", "pick_premium"]
     vals = [timestamp, bottle_id, *(prices.get(c) for c in PRICE_COLS), market_value,
-            sources_count, msrp, paid, gain_loss_dollar, gain_loss_pct]
+            sources_count, msrp, paid, gain_loss_dollar, gain_loss_pct,
+            estimated_value, pick_premium]
     conn = connect()
     try:
         with conn.cursor() as cur:
@@ -618,6 +653,8 @@ def update_bottle_fields(bottle_id, fields, user_id):
             v = normalize_category(v)
         elif col == "volume_ml":
             v = normalize_volume_ml(v)
+        elif col == "pick_premium":
+            v = normalize_pick_premium(v)
         else:
             v = v if (v is not None and str(v).strip() != "") else None
         sets.append(f"{col}=%s")

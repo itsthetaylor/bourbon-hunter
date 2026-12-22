@@ -173,6 +173,7 @@ def _render_collection(error=None, status_code=200, category=None):
             standard_volume=db.DEFAULT_VOLUME_ML,
             market=db.latest_market_values(current_user.id),
             url_labels=URL_LABELS,
+            store_pick_premium=f"{pipeline.STORE_PICK_PREMIUM:g}",
             user_email=current_user.email,
             is_admin=current_user.is_admin,
             error=error,
@@ -324,6 +325,15 @@ def edit(bottle_id):
                     error=f"'{raw}' is not a valid volume in ml.", status_code=400)
         # Blank -> the column default; volume_ml is NOT NULL.
         fields["volume_ml"] = db.normalize_volume_ml(raw)
+
+    if "pick_premium" in request.form:
+        raw = request.form.get("pick_premium", "").strip()
+        try:
+            db.normalize_pick_premium(raw)
+        except ValueError:
+            return _render_collection(
+                error=f"'{raw}' is not a valid store-pick premium.", status_code=400)
+        fields["pick_premium"] = raw
 
     for key in URL_KEYS:
         if key in request.form:
@@ -480,6 +490,8 @@ h1 {
   padding: 10px 0 14px; border-bottom: 1px solid rgba(212,165,116,.12); margin-bottom: 14px; }
 .market-val { font-family: Georgia, serif; font-size: 26px; color: #d4a574; font-weight: 700; }
 .market-lbl { font-size: 11px; color: #a08770; text-transform: uppercase; letter-spacing: 1.5px; }
+.market-est { font-size: 12px; color: #c9a27a; font-style: italic; margin-top: 2px; }
+.market-est-x { color: #a08770; font-style: normal; }
 .action-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
 .action-form { display: flex; gap: 4px; align-items: center; }
 .btn-action {
@@ -617,6 +629,10 @@ _ACTION_MACRO = """
            name="volume_ml" value="{{ b.volume_ml }}"
            placeholder="{{ standard_volume }}">
     <div class="fld-hint">750 = standard &middot; 1000 = 1L &middot; 1750 = 1.75L</div>
+    <label class="fld" for="pp_{{ b.bottle_id }}">Store-pick premium</label>
+    <input type="number" step="0.01" min="0.01" inputmode="decimal" id="pp_{{ b.bottle_id }}"
+           name="pick_premium" value="{{ b.pick_premium }}" placeholder="auto">
+    <div class="fld-hint">blank = auto (x{{ store_pick_premium }} when the name marks a store pick) &middot; 1 = none</div>
     {% for key, label in url_labels %}
     <label class="fld">{{ label }} URL</label>
     <div class="url-row">
@@ -858,6 +874,12 @@ INDEX_TEMPLATE = """<!DOCTYPE html>
           {%- if snap and snap.market_value %}${{ '%.0f'|format(snap.market_value|float) }}
           {%- else %}&mdash;{% endif %}
         </div>
+        {%- if snap and snap.estimated_value %}
+        <div class="market-est" title="Standard-release median x{{ snap.pick_premium }} store-pick premium. An estimate, not a listed price.">
+          Store-pick est. ${{ '%.0f'|format(snap.estimated_value|float) }}
+          <span class="market-est-x">(x{{ snap.pick_premium }})</span>
+        </div>
+        {%- endif %}
       </div>
       <div style="text-align:center">
         <div class="market-lbl">MSRP</div>

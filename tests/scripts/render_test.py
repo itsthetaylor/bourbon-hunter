@@ -70,7 +70,10 @@ def render(label, **over):
     ctx = dict(cat_sections=cats_all, category_counts=counts, active_category=None,
                total_count=6, show_categories=True, categories=("bourbon","spirit","wine"),
                volume_label=volume_label, standard_volume=750,
-               market={"eagle_rare": {"market_value": 310.0, "sources_count": 3}},
+               market={"eagle_rare": {"market_value": 310.0, "sources_count": 3},
+                       "blantons_a": {"market_value": 100.0, "sources_count": 4,
+                                      "estimated_value": 120.0, "pick_premium": "1.2"}},
+               store_pick_premium="1.2",
                url_labels=[("wooden_cork_url","Wooden Cork")], user_email="x@y.com",
                error=None, authenticated=True, url_for=url_for)
     ctx.update(over)
@@ -90,6 +93,9 @@ checks = [
     ("volume field present",           'name="volume_ml"' in h),
     ("return_category hidden input",   'name="return_category"' in h),
     ("wine option selected for wine",  '<option value="wine" selected>' in h),
+    ("store-pick estimate shown",      "Store-pick est. $120" in h and "(x1.2)" in h),
+    ("estimate only where set",        h.count("Store-pick est.") == 1),
+    ("premium override field",         'name="pick_premium"' in h),
 ]
 
 h2 = render("filtered to wine", cat_sections=[cats_all[2]], active_category="wine")

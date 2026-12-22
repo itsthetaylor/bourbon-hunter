@@ -1,3 +1,4 @@
+import argparse
 import json
 import statistics
 import requests
@@ -372,6 +373,38 @@ SOURCES = [
 assert tuple(k for k, _, _ in SOURCES) == db.SOURCE_KEYS
 
 
+# --------------------------------------------------------------------------- #
+# Store-pick premium. Sources list the standard release, not the pick, so a
+# store pick's value is ESTIMATED as the standard median x a premium. Kept as
+# price_history.estimated_value; market_value stays the plain median.
+# --------------------------------------------------------------------------- #
+
+STORE_PICK_PREMIUM = 1.20
+_STORE_PICK_RE = re.compile(
+    r"store pick|barrel select|private (?:barrel|selection|select)|"
+    r"hand[- ]?picked|selected by|barrel #\s*\d+",
+    re.I,
+)
+
+
+def is_store_pick(name):
+    return bool(_STORE_PICK_RE.search(name or ""))
+
+
+def pick_premium(bottle):
+    """(multiplier, reason) to apply to this bottle's market value, or
+    (None, reason) for no premium. A per-bottle pick_premium overrides the
+    name-based detection: 1.0 switches it off, any other value applies (also
+    to a pick the name doesn't reveal)."""
+    raw = str(bottle.get("pick_premium") or "").strip()
+    if raw:
+        mult = float(raw)
+        return (None, "override 1.0 (off)") if mult == 1.0 else (mult, "override")
+    if is_store_pick(bottle.get("name")):
+        return STORE_PICK_PREMIUM, "store pick (name)"
+    return None, "not a store pick"
+
+
 def process_bottle(bottle, timestamp):
     """Price one bottle. Returns {'market_value', 'paid', 'sources', 'errors'}
     (market_value None when no source produced a price), or None for a
@@ -434,6 +467,11 @@ def process_bottle(bottle, timestamp):
     market_value = statistics.median(prices)
     print("-" * 60)
     print(f"  Market Value (asking, median): ${market_value:,.2f}  (median of {len(prices)})")
+    premium, premium_reason = pick_premium(bottle)
+    estimated_value = market_value * premium if premium else None
+    if estimated_value is not None:
+        print(f"  Store-pick estimate:           ${estimated_value:,.2f}  "
+              f"(x{premium:g}, {premium_reason}; ESTIMATE)")
 
     msrp = float(bottle["msrp"]) if bottle.get("msrp") else None
     paid = float(bottle["paid"]) if bottle.get("paid") else None
@@ -458,6 +496,8 @@ def process_bottle(bottle, timestamp):
         prices=usd_by_col,
         market_value=market_value,
         sources_count=len(prices),
+        estimated_value=estimated_value,
+        pick_premium=premium,
         msrp=msrp,
         paid=paid,
         gain_loss_dollar=delta_dollar,
@@ -465,14 +505,26 @@ def process_bottle(bottle, timestamp):
     )
 
     return {"market_value": market_value, "paid": paid,
-            "sources": len(prices), "errors": errors}
+            "sources": len(prices), "errors": errors,
+            "estimated_value": estimated_value, "pick_premium": premium}
 
 
 def main():
-    # Idempotent: adds the source 5-9 columns on a DB that predates them.
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bottles", nargs="+", metavar="BOTTLE_ID",
+                    help="price only these bottles (default: every active bottle)")
+    args = ap.parse_args()
+
+    # Idempotent: adds the source 5-9 / store-pick columns on an older DB.
     db.init_db()
     # Pricing is owner-agnostic: price EVERY user's active bottles (unscoped).
     bottles = db.get_all_active_for_pricing()
+    if args.bottles:
+        wanted = set(args.bottles)
+        missing = wanted - {b["bottle_id"] for b in bottles}
+        if missing:
+            raise SystemExit(f"not active bottles: {', '.join(sorted(missing))}")
+        bottles = [b for b in bottles if b["bottle_id"] in wanted]
 
     timestamp = datetime.now().isoformat(timespec="seconds")
     print(f"Loaded {len(bottles)} active bottles from the database")

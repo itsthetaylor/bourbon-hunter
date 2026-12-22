@@ -38,7 +38,7 @@ url_blocklist.json lists, per bottle_id, URLs that must never be matched to
 it again (a page that passed the matcher but prices the wrong thing). Add one
 with --block, which also clears it from the bottle if it is the current URL.
 
-Usage:  python find_urls.py [--dry-run] [--budget N]
+Usage:  python find_urls.py [--dry-run] [--budget N] [--bottles ID ...]
         python find_urls.py --block BOTTLE_ID URL
 """
 
@@ -139,6 +139,7 @@ def norm_text(s):
     s = s.replace("c.y.p.b.", "cypb").replace("w.l.", "wl")
     s = re.sub(r"\bc[\s.+-]*y[\s.+-]*p[\s.+-]*b\b", "cypb", s)
     s = s.replace("e.h.", "eh").replace("b.i.b.", "bib")
+    s = re.sub(r"\be[\s.+-]+h\b", "eh", s)          # slug "colonel-e-h-taylor"
     s = re.sub(r"bottled[\s-]+in[\s-]+bond", "bib", s)
     s = re.sub(r"straight[\s-]+from[\s-]+the[\s-]+barrel", "sftb", s)
     s = re.sub(r"\bf\W*c?k\b", "fck", s)
@@ -169,6 +170,9 @@ def split_name(name):
 
 def _slug_to_text(url):
     path = unquote(unquote(urlsplit(url).path))
+    # Site path furniture is not product vocabulary.
+    path = re.sub(r"^/(?:collections/[^/]+/)?(?:products|p/\d+|whiskies/whisky/\d+|find|"
+                  r"bottle/\d+|group/\d+)/?", "/", path)
     path = re.sub(r"(\d)-(\d{1,2})-?(l|lt|liter|litre)\b", r"\1.\2\3", path)   # 1-75l -> 1.75l
     path = re.sub(r"(\d{2,3})-(\d)-?(proof|pf)\b", r"\1.\2 \3", path)         # 126-5-proof
     return re.sub(r"[-_/+]", " ", path)
@@ -294,6 +298,16 @@ def bbb_title(url):
             soup = BeautifulSoup(r.text, "html.parser")
             t = soup.title.get_text(strip=True) if soup.title else ""
             title = re.sub(r"\s*Value\s*\|\s*Bottle Blue Book\s*$", "", t) or None
+            # The title omits the bottling year and proof ("Cured Oak" is the
+            # 2015 17-year, "Barrel Proof Batch 1" is 134.5): append them from
+            # the Bottle Information block so the year/proof checks see them.
+            info = " ".join(soup.get_text(" ", strip=True).split())
+            year = re.search(r"Bottled\s+((?:19|20)\d\d)\b", info)
+            proof = re.search(r"\bProof\s+(\d{2,3}(?:\.\d+)?)\b", info)
+            if title and year:
+                title += f" {year.group(1)}"
+            if title and proof:
+                title += f" {proof.group(1)} proof"
     except requests.RequestException:
         title = None
     _bbb_cache[url] = title
@@ -382,6 +396,11 @@ def evaluate(bottle, key, result):
     core, extras = split_name(bottle["name"])
     core_toks = [t for t in tokens(core) if t not in GENERIC]
     all_bottle_toks = set(tokens(bottle["name"])) | set(tokens(bottle.get("batch") or ""))
+    # Sazerac / Buffalo Trace lot codes start L<yy><ddd> ("L26086" = 2026, day
+    # 86): that bottling year is known, so a "2026" release listing is ours.
+    lot_year = re.match(r"\s*L(\d{2})\d{3}", bottle.get("bottle_code") or "")
+    if lot_year:
+        all_bottle_toks.add(f"20{lot_year.group(1)}")
     cand_toks = set(tokens(ident_text))
     # Map aliases onto the bottle's vocabulary.
     for t in list(cand_toks):
@@ -396,10 +415,17 @@ def evaluate(bottle, key, result):
     coverage = hit / len(words) if words else 1.0
     if coverage < 0.75:
         return None, url, f"word coverage {coverage:.0%}"
+    # Rye vs bourbon is a different product, never a word a listing may drop
+    # (E.H. Taylor Barrel Proof Rye vs the bourbon Barrel Proof).
+    if "rye" in words and "rye" not in cand_toks:
+        return None, url, "missing 'rye'"
 
     # Stagg (formerly Stagg Jr.) is the one place "jr" is the same product.
     allowed = set(all_bottle_toks)
     if "stagg" in all_bottle_toks and "george" not in all_bottle_toks:
+        allowed |= {"jr", "junior"}
+    # Colonel E.H. Taylor, Jr. -- retailers usually keep the "Jr."
+    if "taylor" in all_bottle_toks and "eh" in all_bottle_toks:
         allowed |= {"jr", "junior"}
     if "winkle" in all_bottle_toks:
         allowed |= {"pappy"}
@@ -440,7 +466,9 @@ def evaluate(bottle, key, result):
     note = ""
     proof = _float(bottle.get("proof"))
     found = proofs_in(f"{title} {slug_text} {result.get('snippet', '')}")
-    proof_exact = 1 if (proof and any(abs(p - proof) <= 0.6 for p in found)) else 0
+    # Exact: a stated proof is exact, and ABV x 2 is exact to 0.1. Batch
+    # releases sit a few tenths apart (E.H. Taylor BP 127.3 / 127.4 / 127.9).
+    proof_exact = 1 if (proof and any(abs(p - proof) <= 0.05 for p in found)) else 0
     if proof and found and not proof_exact:
         return None, url, f"proof {sorted(found)} != {proof:g}"
     if bottle.get("_proof_disambiguates") and not proof_exact:
@@ -449,7 +477,9 @@ def evaluate(bottle, key, result):
     # matching proof on a batch release (Handy 2025 129.8) ties it to ours.
     year_toks = set(tokens(year_source)) if year_source is not None else cand_toks
     years = [t for t in year_toks if re.fullmatch(r"(19|20)\d\d", t) and t not in all_bottle_toks]
-    if years and not (proof_exact and batch_variable(bottle)):
+    # When the lot code dates the bottle, any other release year is wrong, even
+    # at a matching proof (E.H. Taylor BP 127.3 exists as 2021 and 2024 batches).
+    if years and (lot_year or not (proof_exact and batch_variable(bottle))):
         return None, url, f"year {sorted(years)}"
     edition = re.search(r"\b(?:edition|ed|chapter)\s+(iv|i{1,3}|\d+)\b", norm_text(ident_text))
     if edition and not proof_exact:
@@ -560,6 +590,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="search and match, write nothing")
     ap.add_argument("--budget", type=int, default=45, help="max NEW SerpApi searches this run")
+    ap.add_argument("--bottles", nargs="+", metavar="BOTTLE_ID",
+                    help="search only these bottles (default: every active bourbon/spirit)")
     ap.add_argument("--block", nargs=2, metavar=("BOTTLE_ID", "URL"),
                     help="never match URL to BOTTLE_ID again (and clear it if set), then exit")
     args = ap.parse_args()
@@ -587,6 +619,15 @@ def main():
     for b in bottles:
         if not b.get("batch") and len(by_core.get(" ".join(tokens(split_name(b["name"])[0])), ())) > 1:
             b["_proof_disambiguates"] = True
+
+    # Narrow AFTER the proof check above, which has to see the whole collection.
+    if args.bottles:
+        wanted = set(args.bottles)
+        missing = wanted - {b["bottle_id"] for b in bottles}
+        if missing:
+            sys.exit(f"not active bourbon/spirit bottles: {', '.join(sorted(missing))}")
+        bottles = [b for b in bottles if b["bottle_id"] in wanted]
+        print(f"searching {len(bottles)} of them (--bottles)")
 
     matches = {b["bottle_id"]: {} for b in bottles}   # bottle_id -> {site: (url, note)}
     rejected = {b["bottle_id"]: [] for b in bottles}
