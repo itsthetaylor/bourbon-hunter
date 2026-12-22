@@ -1,7 +1,8 @@
-import ast, io, sys
+import ast, io, os, sys
 from jinja2 import Environment
 
-src = io.open("/home/user/bourbon-hunter/flask_app.py", encoding="utf-8").read()
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+src = io.open(os.path.join(REPO, "flask_app.py"), encoding="utf-8").read()
 tree = ast.parse(src)
 
 # Exec only the pure-string top-level constants (templates + CSS), so we get the

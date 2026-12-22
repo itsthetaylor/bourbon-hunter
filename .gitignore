@@ -41,3 +41,6 @@ token.json
 
 # SerpApi response cache for find_urls.py (rebuildable; saves search quota)
 data/.serpapi_cache.json
+
+# Local env backup (holds secrets)
+.env.local-backup
