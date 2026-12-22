@@ -605,6 +605,47 @@ def latest_market_values(user_id):
     return latest
 
 
+def price_history_rows(user_id):
+    """Every price snapshot (CSV-shaped, oldest first) for THIS user's bottles,
+    including ones since drunk or sold, for the value-over-time graph."""
+    conn = connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                'SELECT ph.* FROM price_history ph '
+                'JOIN bottles b ON b.bottle_id = ph.bottle_id '
+                'WHERE b.user_id = %s ORDER BY ph."timestamp", ph.id',
+                (user_id,),
+            )
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    return [_history_dict(r) for r in rows]
+
+
+def set_paid_prices(user_id, prices):
+    """Fill in MISSING paid prices, {bottle_id: amount}, in one transaction.
+    Only the user's own bottles with no price yet are touched, so a stale form
+    can't overwrite one entered since. Returns how many were written."""
+    if not prices:
+        return 0
+    conn = connect()
+    try:
+        written = 0
+        with conn.cursor() as cur:
+            for bottle_id, amount in prices.items():
+                cur.execute(
+                    "UPDATE bottles SET paid=%s "
+                    "WHERE bottle_id=%s AND user_id=%s AND paid IS NULL",
+                    (float(amount), bottle_id, user_id),
+                )
+                written += cur.rowcount
+        conn.commit()
+        return written
+    finally:
+        conn.close()
+
+
 # --------------------------------------------------------------------------- #
 # Bottle reads — UNSCOPED batch/system helpers (never a user request path)
 # --------------------------------------------------------------------------- #

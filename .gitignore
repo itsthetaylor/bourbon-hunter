@@ -44,3 +44,8 @@ data/.serpapi_cache.json
 
 # Local env backup (holds secrets)
 .env.local-backup
+
+# Local preview output: contains your collection and purchase prices
+preview/data/
+preview/screenshots/
+preview/index.html
