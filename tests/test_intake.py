@@ -21,6 +21,7 @@ CASES = [
     ("test_batch.py",  True),    # 20-image cap, downscale, failed/processed routing
     ("test_item6.py",  True),    # write-loop isolation, dedup, failed vision call
     ("test_shelf.py",  True),    # 110-photo / 30-bottle shelf, end to end
+    ("test_password_db.py", True),  # password change + one-time reset links, real SQL
 ]
 
 

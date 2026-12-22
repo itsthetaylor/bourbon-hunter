@@ -113,6 +113,19 @@ CREATE TABLE IF NOT EXISTS price_history (
     estimated_value        DOUBLE PRECISION,
     pick_premium           DOUBLE PRECISION
 );
+
+-- One-time password reset links an admin issues. Only the SHA-256 of the
+-- token is stored: the link itself is shown once and never saved, so a copy
+-- of this table cannot be used to reset anyone's password.
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    id          SERIAL PRIMARY KEY,
+    user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash  TEXT NOT NULL UNIQUE,
+    created_by  INTEGER REFERENCES users(id),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at  TIMESTAMPTZ NOT NULL,
+    used_at     TIMESTAMPTZ
+);
 """
 
 # Additive migrations for databases that already exist. Every statement must be
@@ -400,6 +413,111 @@ def get_admin_user_id():
             cur.execute("SELECT id FROM users WHERE is_admin ORDER BY id LIMIT 1")
             r = cur.fetchone()
             return r["id"] if r else None
+    finally:
+        conn.close()
+
+
+def list_users():
+    """All accounts (id, email, is_admin) for the admin reset-link form."""
+    conn = connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, email, is_admin FROM users ORDER BY id")
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
+# --------------------------------------------------------------------------- #
+# Passwords and one-time reset links
+# --------------------------------------------------------------------------- #
+
+_VOID_RESETS = ("UPDATE password_reset_tokens SET used_at = now() "
+                "WHERE user_id = %s AND used_at IS NULL")
+
+
+def set_password_hash(user_id, password_hash):
+    """Replace a user's bcrypt hash and void any reset link still open for
+    them, in one transaction. Raises ValueError if the user does not exist."""
+    if not password_hash:
+        raise ValueError("password_hash is required")
+    conn = connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE users SET password_hash=%s WHERE id=%s",
+                        (password_hash, user_id))
+            if cur.rowcount != 1:
+                raise ValueError(f"no user {user_id!r}")
+            cur.execute(_VOID_RESETS, (user_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def create_password_reset(user_id, token_hash, created_by, ttl_hours):
+    """Store a reset link's token hash, valid for ttl_hours. Any earlier
+    unused link for the same user is voided, so only the newest one works.
+    Returns the expiry (timestamptz)."""
+    conn = connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM users WHERE id=%s", (user_id,))
+            if cur.fetchone() is None:
+                raise ValueError(f"no user {user_id!r}")
+            cur.execute(_VOID_RESETS, (user_id,))
+            cur.execute(
+                "INSERT INTO password_reset_tokens (user_id, token_hash, created_by, expires_at) "
+                "VALUES (%s, %s, %s, now() + make_interval(hours => %s)) RETURNING expires_at",
+                (user_id, token_hash, created_by, int(ttl_hours)),
+            )
+            expires_at = cur.fetchone()["expires_at"]
+        conn.commit()
+        return expires_at
+    finally:
+        conn.close()
+
+
+def get_valid_reset(token_hash):
+    """{user_id, email, expires_at} for an unused, unexpired link, else None."""
+    conn = connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT t.user_id, u.email, t.expires_at FROM password_reset_tokens t "
+                "JOIN users u ON u.id = t.user_id "
+                "WHERE t.token_hash=%s AND t.used_at IS NULL AND t.expires_at > now()",
+                (token_hash,),
+            )
+            return cur.fetchone()
+    finally:
+        conn.close()
+
+
+def consume_password_reset(token_hash, password_hash):
+    """Use a reset link: mark it used and set the new password atomically.
+    Claiming the row and checking expiry happen in one UPDATE, so two
+    submissions of the same link can never both succeed. Returns the user id,
+    or None when the link is unknown, used or expired (nothing is changed)."""
+    if not password_hash:
+        raise ValueError("password_hash is required")
+    conn = connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE password_reset_tokens SET used_at = now() "
+                "WHERE token_hash=%s AND used_at IS NULL AND expires_at > now() "
+                "RETURNING user_id",
+                (token_hash,),
+            )
+            r = cur.fetchone()
+            if r is None:
+                conn.rollback()
+                return None
+            cur.execute("UPDATE users SET password_hash=%s WHERE id=%s",
+                        (password_hash, r["user_id"]))
+            cur.execute(_VOID_RESETS, (r["user_id"],))
+        conn.commit()
+        return r["user_id"]
     finally:
         conn.close()
 

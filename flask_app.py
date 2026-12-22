@@ -11,6 +11,8 @@ SECURITY CONTRACT (do not break):
   * Passwords are bcrypt-hashed (auth.py); never stored or logged in plaintext.
   * Sessions via Flask-Login (signed cookie); secret from FLASK_SECRET_KEY env var.
   * Signup is invite-gated by the SIGNUP_CODE env var.
+  * Password reset links are admin-issued, one-time and expire after 24h; only
+    the SHA-256 of the token is stored, and the link is shown once.
 """
 
 import logging
@@ -20,7 +22,7 @@ import traceback
 
 from flask import (
     Flask, request, redirect, url_for, render_template_string, abort, jsonify,
-    get_flashed_messages,
+    get_flashed_messages, make_response,
 )
 from flask_login import login_required, login_user, logout_user, current_user
 from werkzeug.exceptions import HTTPException
@@ -278,6 +280,86 @@ def welcome():
 def logout():
     logout_user()
     return redirect(url_for("index"))
+
+
+# --------------------------------------------------------------------------- #
+# Passwords: change your own, and admin-issued one-time reset links
+# --------------------------------------------------------------------------- #
+
+def _private(resp, status=200):
+    """A page holding a reset link or token: never cached, never sent as a
+    Referer (the token is in the URL path)."""
+    r = make_response(resp, status)
+    r.headers["Cache-Control"] = "no-store"
+    r.headers["Referrer-Policy"] = "no-referrer"
+    return r
+
+
+@app.route("/account/password", methods=["GET", "POST"])
+@login_required
+def change_password():
+    error = done = None
+    if request.method == "POST":
+        row = db.get_user_by_id(current_user.id)
+        new = request.form.get("new_password", "")
+        if not row or not auth.verify_password(request.form.get("current_password", ""),
+                                               row["password_hash"]):
+            error = "Your current password is not right."
+        else:
+            error = auth.password_problem(new, request.form.get("confirm_password", ""))
+        if not error:
+            db.set_password_hash(current_user.id, auth.hash_password(new))
+            done = "Password changed."
+    return render_template_string(PASSWORD_TEMPLATE, error=error, done=done,
+                                  user_email=current_user.email), (400 if error else 200)
+
+
+@app.route("/admin/reset-link", methods=["GET", "POST"])
+@login_required
+def admin_reset_link():
+    """Admin only: issue a one-time link that lets one account set a new
+    password. The link is shown once; only its token's hash is stored."""
+    if not current_user.is_admin:
+        abort(404)  # don't advertise that the page exists
+    error = link = expires_at = target = None
+    users = db.list_users()
+    if request.method == "POST":
+        try:
+            uid = int(request.form.get("user_id", ""))
+        except ValueError:
+            uid = None
+        target = next((u for u in users if u["id"] == uid), None)
+        if target is None:
+            error = "Pick an account."
+        else:
+            token, token_hash = auth.new_reset_token()
+            expires_at = db.create_password_reset(target["id"], token_hash, current_user.id,
+                                                  auth.RESET_TOKEN_TTL_HOURS)
+            link = url_for("reset_password", token=token, _external=True)
+    return _private(render_template_string(
+        ADMIN_RESET_TEMPLATE, users=users, error=error, link=link, target=target,
+        expires_at=expires_at, ttl_hours=auth.RESET_TOKEN_TTL_HOURS,
+    ), 400 if error else 200)
+
+
+@app.route("/reset/<token>", methods=["GET", "POST"])
+def reset_password(token):
+    """Public: set a new password with a one-time link. An unknown, used or
+    expired link all look the same, so the page reveals nothing about which."""
+    token_hash = auth.hash_reset_token(token)
+    reset = db.get_valid_reset(token_hash)
+    if reset is None:
+        return _private(render_template_string(RESET_TEMPLATE, state="invalid"), 404)
+    error = None
+    if request.method == "POST":
+        new = request.form.get("new_password", "")
+        error = auth.password_problem(new, request.form.get("confirm_password", ""))
+        if not error:
+            if db.consume_password_reset(token_hash, auth.hash_password(new)) is None:
+                return _private(render_template_string(RESET_TEMPLATE, state="invalid"), 404)
+            return _private(render_template_string(RESET_TEMPLATE, state="done"))
+    return _private(render_template_string(RESET_TEMPLATE, state="form", error=error,
+                                           email=reset["email"]), 400 if error else 200)
 
 
 # --------------------------------------------------------------------------- #
@@ -780,10 +862,104 @@ WELCOME_TEMPLATE = """<!DOCTYPE html>
     <div class="rule"></div>
     <p class="lead">You're on the list. Bottle intake opens soon &mdash; you'll be the first to know.</p>
     <span class="signed">Signed in as {{ user_email }}.</span>
-    <span class="secondary"><a href="{{ url_for('logout') }}">Log out</a></span>
+    <span class="secondary"><a href="{{ url_for('change_password') }}">Change password</a> &middot; <a href="{{ url_for('logout') }}">Log out</a></span>
   </div>
 </body>
 </html>"""
+
+_ACCOUNT_HEAD = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0705">
+<meta name="referrer" content="no-referrer">
+<title>{{ page_title }} &middot; Love My Bourbons</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&display=swap" rel="stylesheet">
+<style>""" + PREMIUM_CSS + """
+.notice { background: rgba(40,70,40,.55); border: 1px solid rgba(150,210,150,.45); color: #d3ecd3;
+  border-radius: 4px; padding: 11px 13px; margin-bottom: 6px; font-size: 13px; }
+.card select { width: 100%; background: #0b0705; color: #e8dcc8; border: 1px solid rgba(201,165,104,.25);
+  border-radius: 4px; padding: 13px 12px; font-size: 16px; }
+.link-box { word-break: break-all; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px;
+  background: #0b0705; border: 1px solid rgba(201,165,104,.35); border-radius: 4px; padding: 12px;
+  color: #e9d3a3; user-select: all; }
+.hint { font-size: 12.5px; color: #9a8a72; margin-top: 10px; line-height: 1.5; }
+</style>
+</head>
+<body>
+  <div class="frame">
+    <div class="overline">Members</div>
+    <h1 class="wordmark">Love My Bourbons</h1>
+    <div class="rule"></div>
+    <div class="card">
+"""
+
+_ACCOUNT_FOOT = """
+    </div>
+    <div class="footnote">By invitation only</div>
+  </div>
+</body>
+</html>"""
+
+PASSWORD_TEMPLATE = ("{% set page_title = 'Change password' %}" + _ACCOUNT_HEAD + """
+      {% if error %}<div class="banner">{{ error }}</div>{% endif %}
+      {% if done %}<div class="notice">{{ done }}</div>{% endif %}
+      <form method="post" action="{{ url_for('change_password') }}">
+        <input type="email" name="email" value="{{ user_email }}" autocomplete="username" hidden>
+        <label class="fld">Current password</label>
+        <input type="password" name="current_password" autocomplete="current-password" required autofocus>
+        <label class="fld">New password (min 8 characters)</label>
+        <input type="password" name="new_password" autocomplete="new-password" minlength="8" required>
+        <label class="fld">New password again</label>
+        <input type="password" name="confirm_password" autocomplete="new-password" minlength="8" required>
+        <button type="submit" class="btn">Change password</button>
+      </form>
+      <div class="alt"><a href="{{ url_for('collection') }}">Back to your collection</a></div>
+""" + _ACCOUNT_FOOT)
+
+ADMIN_RESET_TEMPLATE = ("{% set page_title = 'Reset link' %}" + _ACCOUNT_HEAD + """
+      {% if error %}<div class="banner">{{ error }}</div>{% endif %}
+      {% if link %}
+        <div class="notice">One-time link for {{ target.email }}. It is shown only now.</div>
+        <div class="link-box">{{ link }}</div>
+        <div class="hint">Works once, until {{ expires_at.strftime('%b %d, %Y %H:%M UTC') }}
+          ({{ ttl_hours }} hours). Making another link for this account cancels this one.
+          Send it to them yourself; it is not emailed.</div>
+      {% endif %}
+      <form method="post" action="{{ url_for('admin_reset_link') }}">
+        <label class="fld">Account</label>
+        <select name="user_id" required>
+          {% for u in users %}
+          <option value="{{ u.id }}"{% if target and target.id == u.id %} selected{% endif %}>{{ u.email }}{% if u.is_admin %} (admin){% endif %}</option>
+          {% endfor %}
+        </select>
+        <button type="submit" class="btn">Make a reset link</button>
+      </form>
+      <div class="alt"><a href="{{ url_for('collection') }}">Back to your collection</a></div>
+""" + _ACCOUNT_FOOT)
+
+RESET_TEMPLATE = ("{% set page_title = 'Set a new password' %}" + _ACCOUNT_HEAD + """
+      {% if state == 'invalid' %}
+        <div class="banner">This reset link is not valid. It may have been used already or expired.</div>
+        <div class="alt">Ask for a new link, or <a href="{{ url_for('login') }}">sign in</a>.</div>
+      {% elif state == 'done' %}
+        <div class="notice">Your password is set.</div>
+        <div class="alt"><a href="{{ url_for('login') }}">Sign in</a></div>
+      {% else %}
+        {% if error %}<div class="banner">{{ error }}</div>{% endif %}
+        <form method="post">
+          <input type="email" name="email" value="{{ email }}" autocomplete="username" hidden>
+          <label class="fld">New password for {{ email }} (min 8 characters)</label>
+          <input type="password" name="new_password" autocomplete="new-password" minlength="8" required autofocus>
+          <label class="fld">New password again</label>
+          <input type="password" name="confirm_password" autocomplete="new-password" minlength="8" required>
+          <button type="submit" class="btn">Set password</button>
+        </form>
+      {% endif %}
+""" + _ACCOUNT_FOOT)
 
 INDEX_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
@@ -804,6 +980,8 @@ INDEX_TEMPLATE = """<!DOCTYPE html>
   <nav class="nav">
     <a href="{{ url_for('collection') }}" class="active">Bottles</a>
     <a href="{{ url_for('urls') }}">URL Tool</a>
+    {% if is_admin %}<a href="{{ url_for('admin_reset_link') }}">Reset links</a>{% endif %}
+    <a href="{{ url_for('change_password') }}">Password</a>
     <a href="{{ url_for('logout') }}">Log out</a>
   </nav>
 
@@ -963,6 +1141,7 @@ URLS_TEMPLATE = """<!DOCTYPE html>
   <nav class="nav">
     <a href="{{ url_for('collection') }}">Bottles</a>
     <a href="{{ url_for('urls') }}" class="active">URL Tool</a>
+    <a href="{{ url_for('change_password') }}">Password</a>
     <a href="{{ url_for('logout') }}">Log out</a>
   </nav>
   {% if not bottles %}

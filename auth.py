@@ -7,6 +7,10 @@ Passwords are NEVER stored or logged in plaintext — only bcrypt hashes, produc
 here and stored via db.create_user.
 """
 
+import hashlib
+import hmac
+import secrets
+
 import bcrypt
 from flask_login import LoginManager, UserMixin
 
@@ -40,6 +44,34 @@ def verify_password(password, password_hash):
         )
     except (ValueError, TypeError):
         return False
+
+
+MIN_PASSWORD_LEN = 8
+RESET_TOKEN_TTL_HOURS = 24
+
+
+def password_problem(new_password, confirm):
+    """Why a new password can't be used, or None when it can."""
+    if len(new_password or "") < MIN_PASSWORD_LEN:
+        return f"Password must be at least {MIN_PASSWORD_LEN} characters."
+    if len((new_password or "").encode("utf-8")) > BCRYPT_MAX_BYTES:
+        return "Password is too long (max 72 bytes)."
+    if not hmac.compare_digest(new_password or "", confirm or ""):
+        return "The two passwords don't match."
+    return None
+
+
+def new_reset_token():
+    """(token, token_hash) for a one-time reset link. The token goes in the
+    link and is never stored; only its hash is. 32 random bytes need no slow
+    hash (bcrypt is for guessable secrets), and SHA-256 lets the link be found
+    by an indexed lookup."""
+    token = secrets.token_urlsafe(32)
+    return token, hash_reset_token(token)
+
+
+def hash_reset_token(token):
+    return hashlib.sha256((token or "").encode("utf-8")).hexdigest()
 
 
 class User(UserMixin):
