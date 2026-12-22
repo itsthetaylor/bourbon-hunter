@@ -47,7 +47,7 @@ import db
 
 pillow_heif.register_heif_opener()  # lets Pillow open .heic/.heif (iPhone photos)
 
-MODEL = "claude-sonnet-5-5"   # current Sonnet. Runs adaptive thinking by default,
+MODEL = "claude-sonnet-5-6"   # current Sonnet. Runs adaptive thinking by default,
                               # so the response holds thinking blocks before the
                               # text block, and thinking tokens count toward
                               # max_tokens (see identify_bottle).
