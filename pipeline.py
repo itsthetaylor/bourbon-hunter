@@ -193,8 +193,15 @@ def get_price_bbb(url, target_proof=None):
     bottle_boxes = soup.find_all("a", class_="bottle_listings_box")
     for box in bottle_boxes:
         text = box.get_text()
-        if target_proof and (f"Proof:" not in text or target_proof not in text):
-            continue
+        if target_proof:
+            # Numeric, not substring: the DB stores "126.0" while a card reads
+            # "Proof: 126", and "Proof: 112.5" must not match a target of "12".
+            m = re.search(r"Proof:\s*([\d.]+)", text)
+            try:
+                if not m or abs(float(m.group(1)) - float(target_proof)) > 0.05:
+                    continue
+            except ValueError:
+                continue
         info_divs = box.find_all("div", class_="listings_box_data_info_subject")
         for div in info_divs:
             if "Market Estimate" in div.get_text():
@@ -233,7 +240,11 @@ def get_price_keg_n_bottle(url):
     soup = BeautifulSoup(response.text, "html.parser")
     price_span = soup.find("span", class_="price--highlight")
     if not price_span:
-        return None
+        # price--highlight only exists on a marked-down item; a regular-priced
+        # one has a plain span.price. Keg N Bottle is Shopify, so read the
+        # product JSON instead of chasing theme markup.
+        found = _fetch_shopify(url)
+        return found[0] if found else None
     matches = re.findall(r"\$[\d,]+\.\d{2}", price_span.get_text())
     if not matches:
         return None

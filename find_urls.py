@@ -45,6 +45,7 @@ import sys
 from urllib.parse import urlsplit, parse_qs, unquote
 
 import requests
+from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
 import db
@@ -109,7 +110,7 @@ VARIANT_MARKERS = {
     "williams", "foursquare", "fitzgerald", "japanese", "takara", "export",
     "lot", "straight-from-the-barrel", "craft", "perfect", "magnum", "kosher",
     "pick", "bundle", "collection", "trio", "duo", "ii", "iii", "iv", "pk",
-    "case", "squat", "dusty", "vintage",
+    "case", "squat", "dusty", "vintage", "embossed",
 }
 # More unexplained words than this on a candidate means it is some other
 # listing (a festival bottling, a horse-stopper collection, ...): skip it.
@@ -271,6 +272,28 @@ class Searcher:
 _shopify_cache = {}
 
 
+_bbb_cache = {}
+
+
+def bbb_title(url):
+    """Bottle Blue Book's own name for a /bottle/ page ("Weller 12 Year
+    Embossed Wheat"). Google truncates these titles, which hid the dusty
+    bottling behind "Weller 12 Year"."""
+    if url in _bbb_cache:
+        return _bbb_cache[url]
+    title = None
+    try:
+        r = requests.get(url, headers=pipeline.headers, timeout=pipeline.REQUEST_TIMEOUT)
+        if r.status_code == 200:
+            soup = BeautifulSoup(r.text, "html.parser")
+            t = soup.title.get_text(strip=True) if soup.title else ""
+            title = re.sub(r"\s*Value\s*\|\s*Bottle Blue Book\s*$", "", t) or None
+    except requests.RequestException:
+        title = None
+    _bbb_cache[url] = title
+    return title
+
+
 def shopify_product(url):
     """(title, [(variant id, variant title)]) from a Shopify store's product
     JSON; None if the store isn't Shopify-shaped; False when the product is
@@ -341,6 +364,10 @@ def evaluate(bottle, key, result):
             # own title. Everything else still reads the handle too: pack
             # sizes and proofs are often only there.
             year_source = shop[0]
+    elif key == "bbb" and "/bottle/" in url:
+        own = bbb_title(url)
+        if own:
+            title = own
     # Drop " - Keg N Bottle" / " | Wine-Searcher" style suffixes from Google titles.
     title_core = re.sub(r"\s[|–-]\s[^|–-]{0,40}$", "", title)
     ident_text = f"{title_core} {slug_text}"
