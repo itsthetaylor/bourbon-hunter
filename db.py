@@ -196,7 +196,9 @@ _UPDATABLE = _MONEY_COLS | set(URL_COLS) | {
 
 def connect():
     """Open a Postgres connection whose cursors yield dict-like rows."""
-    return psycopg2.connect(DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor)
+    # connect_timeout: an unattended job must fail, not hang, if the DB is away.
+    return psycopg2.connect(DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor,
+                            connect_timeout=15)
 
 
 def init_db():

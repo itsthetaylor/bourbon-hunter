@@ -144,7 +144,7 @@ def _jsonld_offer_price(soup):
 def get_price_wooden_cork(url):
     if not url:
         return None
-    response = requests.get(url, headers=headers)
+    response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
     if response.status_code != 200:
         return None
     soup = BeautifulSoup(response.text, "html.parser")
@@ -169,7 +169,7 @@ def get_price_bbb(url, target_proof=None):
     """
     if not url:
         return None
-    response = requests.get(url, headers=headers)
+    response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
     if response.status_code != 200:
         return None
     soup = BeautifulSoup(response.text, "html.parser")
@@ -219,7 +219,7 @@ def get_price_bbb(url, target_proof=None):
 def get_price_barrel_tap(url):
     if not url:
         return None
-    response = requests.get(url, headers=headers)
+    response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
     if response.status_code != 200:
         return None
     soup = BeautifulSoup(response.text, "html.parser")
@@ -235,7 +235,7 @@ def get_price_barrel_tap(url):
 def get_price_keg_n_bottle(url):
     if not url:
         return None
-    response = requests.get(url, headers=headers)
+    response = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
     if response.status_code != 200:
         return None
     soup = BeautifulSoup(response.text, "html.parser")
@@ -405,7 +405,7 @@ def pick_premium(bottle):
     return None, "not a store pick"
 
 
-def process_bottle(bottle, timestamp):
+def process_bottle(bottle, timestamp, dry_run=False):
     """Price one bottle. Returns {'market_value', 'paid', 'sources', 'errors'}
     (market_value None when no source produced a price), or None for a
     skipped (wine) bottle."""
@@ -489,6 +489,12 @@ def process_bottle(bottle, timestamp):
         sign = "+" if delta_dollar >= 0 else ""
         print(f"  Gain/Loss vs. Paid:            {sign}${delta_dollar:,.2f}  ({sign}{delta_pct:.1f}%)")
 
+    if dry_run:
+        print("  (dry run: not saved)")
+        return {"market_value": market_value, "paid": paid,
+                "sources": len(prices), "errors": errors,
+                "estimated_value": estimated_value, "pick_premium": premium}
+
     # Insert as native types — db wraps it in a single transaction.
     db.append_price_history(
         timestamp=timestamp,
@@ -513,10 +519,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bottles", nargs="+", metavar="BOTTLE_ID",
                     help="price only these bottles (default: every active bottle)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="look prices up and print them; write nothing to the database")
     args = ap.parse_args()
 
     # Idempotent: adds the source 5-9 / store-pick columns on an older DB.
-    db.init_db()
+    if not args.dry_run:
+        db.init_db()
     # Pricing is owner-agnostic: price EVERY user's active bottles (unscoped).
     bottles = db.get_all_active_for_pricing()
     if args.bottles:
@@ -533,8 +542,20 @@ def main():
     total_value = 0
     total_paid = 0
 
+    priced, attempted, failed = 0, 0, []
     for bottle in bottles:
-        result = process_bottle(bottle, timestamp)
+        # One bottle failing (a dropped database connection, an odd value) must
+        # not cost every bottle after it its weekly price.
+        try:
+            result = process_bottle(bottle, timestamp, dry_run=args.dry_run)
+        except Exception as e:  # noqa: BLE001 -- unattended run: log and go on
+            print(f"  BOTTLE FAILED {bottle['bottle_id']}: {type(e).__name__}: {e}")
+            failed.append(bottle["bottle_id"])
+            attempted += 1
+            continue
+        if result is not None:
+            attempted += 1
+            priced += result["market_value"] is not None
         if result and result["market_value"] is not None and result["paid"]:
             total_value += result["market_value"]
             total_paid += result["paid"]
@@ -549,7 +570,13 @@ def main():
         pct = (delta / total_paid) * 100
         sign = "+" if delta >= 0 else ""
         print(f"  Total Gain/Loss:   {sign}${delta:,.2f}  ({sign}{pct:.1f}%)")
-        print("\nHistory logged to: price_history")
+        if not args.dry_run:
+            print("\nHistory logged to: price_history")
+
+    print(f"\nPriced {priced} of {attempted} bottles; {len(failed)} failed.")
+    # A non-zero exit shows as a failed run in the scheduler.
+    if failed or (attempted and not priced):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
