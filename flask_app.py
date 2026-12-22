@@ -729,6 +729,7 @@ table.weeks { width: 100%; border-collapse: collapse; font-size: 13px; margin-to
 table.weeks td, table.weeks th { text-align: right; padding: 5px 0; border-bottom: 1px solid rgba(212,165,116,.15); }
 table.weeks td:first-child, table.weeks th:first-child { text-align: left; }
 summary.more { cursor: pointer; font-size: 13px; color: #e6bd8a; padding: 10px 0 4px; }
+.grp-details { margin-top: -10px; } .grp-summary { border-top: none; }
 ol.top { list-style: none; }
 ol.top li { display: flex; gap: 10px; align-items: baseline; padding: 9px 0;
   border-top: 1px solid rgba(212,165,116,.15); }

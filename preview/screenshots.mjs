@@ -2,7 +2,7 @@
 //   python preview/serve.py        (in one terminal)
 //   node preview/screenshots.mjs [outDir]
 import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +21,10 @@ const PAGES = [
   ["home-bottle-cards", "/collection", false, "document.getElementById('bottles')?.scrollIntoView()"],
   ["home-sorted-by-gain", "/collection?sort=gain", false, "document.getElementById('bottles')?.scrollIntoView()"],
   ["home-search", "/collection?q=weller", false, "document.getElementById('bottles')?.scrollIntoView()"],
+  ["home-card-two-bottles", "/collection?q=texas", false,
+    "document.querySelector('.grp-details').open = true; document.querySelector('.grp-details').closest('.card').scrollIntoView()"],
+  ["home-card-editing", "/collection?q=antique", false,
+    "document.querySelector('.btn-edit').click(); document.querySelector('.btn-edit').closest('.card').scrollIntoView()"],
   ["home-full", "/collection", true],
   ["paid-prices", "/paid", false],
   ["urls", "/urls", false],
@@ -80,8 +84,29 @@ async function main() {
     writeFileSync(join(OUT, `${name}.png`), Buffer.from(shot.result.data, "base64"));
     console.log("saved", name);
   }
+  if (!process.argv[2]) writeGallery();
   console.log(problems.length ? "PROBLEMS:\n" + problems.join("\n") : "no sideways scrolling on any page");
   ws.close();
+}
+
+// preview/index.html: every screenshot side by side, to open in a browser.
+function writeGallery() {
+  const card = (dir, name) => `<figure><img src="${dir}/${name}.png" alt="${name}" loading="lazy">` +
+    `<figcaption>${name.replaceAll("-", " ")}</figcaption></figure>`;
+  const before = ["home-first-screen", "landing", "sign-in"]
+    .filter((n) => existsSync(join(OUT, "before", `${n}.png`)));
+  writeFileSync(join(HERE, "index.html"), `<!doctype html><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Dashboard preview</title>
+<style>body{background:#161310;color:#eee;font-family:system-ui,sans-serif;margin:0;padding:16px}
+.g{display:flex;flex-wrap:wrap;gap:20px;align-items:flex-start}figure{margin:0;width:320px;max-width:100%}
+img{width:100%;border:1px solid #555;border-radius:14px}figcaption{text-align:center;padding:6px}
+a{color:#e6bd8a}code{background:#2a2520;padding:2px 6px;border-radius:4px}</style>
+<h1>Dashboard preview, phone width (390px)</h1>
+<p>Made from a copy of your collection. To click around: run <code>venv\\Scripts\\python preview\\serve.py</code>
+and open <a href="http://127.0.0.1:5055/collection">http://127.0.0.1:5055/collection</a>. Nothing you change there is saved.</p>
+<div class="g">${PAGES.map(([n]) => card("screenshots", n)).join("")}</div>
+${before.length ? `<h2>Before, for comparison</h2><div class="g">${before.map((n) => card("screenshots/before", n)).join("")}</div>` : ""}`);
+  console.log("gallery: preview/index.html");
 }
 
 main().catch((e) => { console.error(e); process.exitCode = 1; })
