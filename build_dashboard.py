@@ -35,12 +35,11 @@ LANDING_HTML = """<!DOCTYPE html>
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&display=swap" rel="stylesheet">
 <style>
 * { box-sizing: border-box; margin: 0; padding: 0; }
+html { background: #0b0705; }
+body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  background: radial-gradient(circle at 50% 0, rgba(201,165,104,.13), transparent 70vmin); }
 body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  background:
-    radial-gradient(1100px 560px at 50% -12%, rgba(201,165,104,.12), transparent 60%),
-    radial-gradient(900px 700px at 50% 120%, rgba(201,165,104,.05), transparent 55%),
-    #0b0705;
   color: #e8dcc8; min-height: 100vh; line-height: 1.65;
   display: flex; align-items: center; justify-content: center; padding: 40px 22px;
   -webkit-font-smoothing: antialiased;
@@ -58,7 +57,7 @@ body {
   color: #c9a568; font-size: 10px; background: #0b0705; padding: 0 9px; }
 .lead { font-family: "Cormorant Garamond", Georgia, serif; font-style: italic; font-size: 24px;
   color: #ddc9a6; margin-bottom: 12px; }
-.sub { font-size: 15px; color: #9a8a72; max-width: 430px; margin: 0 auto 38px; }
+.sub { font-size: 15px; color: #c6b79d; max-width: 430px; margin: 0 auto 38px; }
 .cta {
   display: inline-block; text-decoration: none; font-size: 12.5px; letter-spacing: 2.5px;
   text-transform: uppercase; font-weight: 700; color: #0b0705;
@@ -66,9 +65,9 @@ body {
   padding: 17px 36px; border-radius: 2px; box-shadow: 0 10px 34px rgba(201,165,104,.20);
 }
 .cta:hover { filter: brightness(1.06); }
-.secondary { display: block; margin-top: 22px; font-size: 13px; letter-spacing: .4px; color: #9a8a72; }
+.secondary { display: block; margin-top: 22px; font-size: 13px; letter-spacing: .4px; color: #c6b79d; }
 .secondary a { color: #c9a568; text-decoration: none; border-bottom: 1px solid rgba(201,165,104,.4); padding-bottom: 1px; }
-.footnote { margin-top: 50px; font-size: 11px; letter-spacing: 2.5px; text-transform: uppercase; color: #6b5c46; }
+.footnote { margin-top: 50px; font-size: 12px; letter-spacing: 2.5px; text-transform: uppercase; color: #ab9b7f; }
 @media (max-width: 480px) { .wordmark { font-size: 48px; } .lead { font-size: 21px; } }
 </style>
 </head>
