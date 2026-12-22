@@ -110,8 +110,18 @@ checks += [
     ("single cat: brands still on", "brand-header" in h4),
 ]
 
-h5 = render("empty collection", cat_sections=[], category_counts=[], show_categories=False, total_count=0)
+# An empty collection reads differently by role: the owner/admin gets the
+# plain empty state, an invitee with nothing yet gets the holding message.
+h5 = render("empty collection (admin)", cat_sections=[], category_counts=[],
+            show_categories=False, total_count=0, is_admin=True)
 checks += [("empty collection message", "No active bottles yet" in h5)]
+
+h6 = render("empty collection (invitee)", cat_sections=[], category_counts=[],
+            show_categories=False, total_count=0, is_admin=False)
+checks += [
+    ("invitee: holding message",      "Stay tuned, my Bourbon friend." in h6),
+    ("invitee: no plain empty state", "No active bottles yet" not in h6),
+]
 
 print("\n" + "=" * 58)
 bad = 0

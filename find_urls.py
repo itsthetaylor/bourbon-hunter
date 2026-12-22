@@ -34,7 +34,12 @@ searches per run (default 45, under the hourly limit).
 
 Only EMPTY url columns are written; a URL already on a bottle is never replaced.
 
+url_blocklist.json lists, per bottle_id, URLs that must never be matched to
+it again (a page that passed the matcher but prices the wrong thing). Add one
+with --block, which also clears it from the bottle if it is the current URL.
+
 Usage:  python find_urls.py [--dry-run] [--budget N]
+        python find_urls.py --block BOTTLE_ID URL
 """
 
 import argparse
@@ -55,6 +60,7 @@ load_dotenv()
 
 OWNER_ID = 1
 CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", ".serpapi_cache.json")
+BLOCKLIST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "url_blocklist.json")
 
 # (stem, short label, domain, product-path regex). Stems are db.SOURCE_KEYS.
 SITES = [
@@ -465,10 +471,60 @@ def evaluate(bottle, key, result):
     return score, url, note or "ok"
 
 
-def best_for_site(bottle, key, results, rejected):
+# ----- per-bottle URL blocklist ---------------------------------------------- #
+
+def _url_key(url):
+    """Comparison form of a URL: host lowercased without www, path decoded and
+    without a trailing slash, query dropped (a blocked page stays blocked
+    whichever ?variant= it is reached by)."""
+    parts = urlsplit((url or "").strip())
+    host = parts.netloc.lower()
+    host = host[4:] if host.startswith("www.") else host
+    path = unquote(unquote(parts.path)).rstrip("/").lower()
+    return f"{host}{path}"
+
+
+def load_blocklist():
+    """{bottle_id: set of _url_key}. A missing file means nothing is blocked."""
+    try:
+        with open(BLOCKLIST_PATH, encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return {}
+    return {bid: {_url_key(u) for u in urls} for bid, urls in raw.items()}
+
+
+def block_url(bottle_id, url):
+    """Add url to bottle_id's blocklist; clear it from the bottle if it is the
+    URL currently stored in any source column."""
+    try:
+        with open(BLOCKLIST_PATH, encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        raw = {}
+    urls = raw.setdefault(bottle_id, [])
+    if _url_key(url) not in {_url_key(u) for u in urls}:
+        urls.append(url)
+    with open(BLOCKLIST_PATH, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(raw, f, indent=2, sort_keys=True)
+        f.write("\n")
+    bottle = db.get_bottle(bottle_id, OWNER_ID)
+    if bottle is None:
+        print(f"Blocked for {bottle_id} (no such bottle for user {OWNER_ID}; nothing cleared)")
+        return
+    cleared = {c: "" for c in db.URL_COLS if bottle.get(c) and _url_key(bottle[c]) == _url_key(url)}
+    if cleared:
+        db.update_bottle_fields(bottle_id, cleared, OWNER_ID)
+    print(f"Blocked {url} for {bottle_id}" + (f"; cleared {', '.join(cleared)}" if cleared else ""))
+
+
+def best_for_site(bottle, key, results, rejected, blocked=frozenset()):
     best = None
     for rank, res in enumerate(results or []):
         if canonical_url(key, res["link"]) is None:
+            continue
+        if _url_key(canonical_url(key, res["link"])) in blocked:
+            rejected.append((key, res["link"], "blocklisted"))
             continue
         score, url, note = evaluate(bottle, key, res)
         if score is None:
@@ -504,7 +560,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="search and match, write nothing")
     ap.add_argument("--budget", type=int, default=45, help="max NEW SerpApi searches this run")
+    ap.add_argument("--block", nargs=2, metavar=("BOTTLE_ID", "URL"),
+                    help="never match URL to BOTTLE_ID again (and clear it if set), then exit")
     args = ap.parse_args()
+
+    if args.block:
+        block_url(*args.block)
+        return
 
     key = os.getenv("SERPAPI_KEY")
     if not key:
@@ -514,6 +576,7 @@ def main():
     bottles = [b for b in db.get_active_bottles(OWNER_ID) if b["category"] in ("bourbon", "spirit")]
     print(f"{len(bottles)} active bourbon/spirit bottles for user {OWNER_ID}")
     searcher = Searcher(key, args.budget)
+    blocklist = load_blocklist()
 
     # Same bottle owned at two proofs (Blanton's 93 and 80): only a listing that
     # states the proof can tell them apart.
@@ -541,7 +604,7 @@ def main():
         for k in ALL_SITES:
             if k in matches[bid]:
                 continue
-            best = best_for_site(bottle, k, pool, rejected[bid])
+            best = best_for_site(bottle, k, pool, rejected[bid], blocklist.get(bid, frozenset()))
             if best:
                 matches[bid][k] = (best[1], best[2])
 
