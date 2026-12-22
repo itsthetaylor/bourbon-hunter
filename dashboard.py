@@ -79,7 +79,13 @@ def bottle_metrics(bottle, snap):
         "sources":     sources,
         "limited":     sources == 1,
         "priced_on":   (snap.get("timestamp") or "")[:10] if value is not None else "",
+        "priced_label": _pretty_date(snap.get("timestamp")) if value is not None else "",
     }
+
+
+def _pretty_date(s):
+    day = _day(s)
+    return f"{day:%b} {day.day}, {day.year}" if day else ""
 
 
 def all_metrics(bottles, market):
@@ -288,7 +294,7 @@ def chart(series, width=340, height=170):
         return None
     left, right, top, bottom = 46, 14, 26, 26
     w, h = width - left - right, height - top - bottom
-    ceiling = _nice_ceiling(max(p["value"] for p in series) * 1.08)
+    ceiling = _nice_ceiling(max(p["value"] for p in series) * 1.2)   # room for the label
     n = len(series)
     points = []
     for i, p in enumerate(series):
@@ -364,4 +370,4 @@ def export_csv(bottles, metrics):
             "" if m["value"] is None else f"{m['value']:.2f}", basis,
             m["sources"] or "", m["priced_on"], b.get("date_acquired"), b.get("bottle_id"),
         )])
-    return "﻿" + out.getvalue()
+    return "\ufeff" + out.getvalue()

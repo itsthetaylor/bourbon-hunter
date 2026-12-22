@@ -66,13 +66,26 @@ counts = [(c["key"], c["label"], c["count"]) for c in cats_all]
 env = Environment()
 tpl = env.from_string(tpl_src)
 
+sys.path.insert(0, REPO)
+import dashboard
+
+market = {"eagle_rare": {"market_value": "310.00", "sources_count": "3"},
+          "blantons_a": {"market_value": "100.00", "sources_count": "1",
+                         "estimated_value": "120.00", "pick_premium": "1.2"}}
+
 def render(label, **over):
-    ctx = dict(cat_sections=cats_all, category_counts=counts, active_category=None,
+    listed = [b for c in over.get("cat_sections", cats_all) for s in c["sections"]
+              for g in s["groups"] for b in g]
+    metrics = dashboard.all_metrics(listed, market)
+    ctx = dict(metrics=metrics, group_info=lambda g: dashboard.group_info(g, metrics),
+               summary=dashboard.summary(listed, metrics), chart=None,
+               top_value=dashboard.top_valuable(listed, metrics),
+               top_gain=dashboard.top_gainers(listed, metrics),
+               flat_groups=None, sort="brand", sorts=dashboard.SORTS, q="",
+               listed_count=len(listed), money=dashboard.money, percent=dashboard.percent,
+               cat_sections=cats_all, category_counts=counts, active_category=None,
                total_count=6, show_categories=True, categories=("bourbon","spirit","wine"),
                volume_label=volume_label, standard_volume=750,
-               market={"eagle_rare": {"market_value": 310.0, "sources_count": 3},
-                       "blantons_a": {"market_value": 100.0, "sources_count": 4,
-                                      "estimated_value": 120.0, "pick_premium": "1.2"}},
                store_pick_premium="1.2",
                url_labels=[("wooden_cork_url","Wooden Cork")], user_email="x@y.com",
                error=None, authenticated=True, url_for=url_for)
@@ -93,8 +106,11 @@ checks = [
     ("volume field present",           'name="volume_ml"' in h),
     ("return_category hidden input",   'name="return_category"' in h),
     ("wine option selected for wine",  '<option value="wine" selected>' in h),
-    ("store-pick estimate shown",      "Store-pick est. $120" in h and "(x1.2)" in h),
-    ("estimate only where set",        h.count("Store-pick est.") == 1),
+    ("store-pick estimate shown",      "Estimated value" in h and "Store pick: $100 &times; 1.2" in h),
+    ("estimate only where set",        h.count("Estimated value") == 1),
+    ("summary box rendered",           "Collection value" in h),
+    ("limited data tag on one source", 'class="tag warn"' in h),
+    ("gain shown on a card",           'class="fig-val up">+$210' in h),
     ("premium override field",         'name="pick_premium"' in h),
 ]
 

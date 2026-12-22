@@ -19,6 +19,7 @@ import logging
 import hmac
 import os
 import traceback
+from datetime import date
 
 from flask import (
     Flask, request, redirect, url_for, render_template_string, abort, jsonify,
@@ -31,6 +32,7 @@ from dotenv import load_dotenv
 
 import auth
 import brands
+import dashboard
 import db
 import pipeline
 
@@ -96,14 +98,7 @@ SCRAPER_BY_KEY = {k: fn for k, _, fn in URL_FIELDS}
 # Display helpers (pure)
 # --------------------------------------------------------------------------- #
 
-def product_groups(bottles):
-    """Group by product_key, preserving order."""
-    from collections import OrderedDict
-    groups = OrderedDict()
-    for b in bottles:
-        pk = b.get("product_key") or b.get("bottle_id")
-        groups.setdefault(pk, []).append(b)
-    return list(groups.values())
+product_groups = dashboard.product_groups
 
 
 def brand_groups(bottles):
@@ -151,29 +146,54 @@ def _safe_next(nxt):
     return None
 
 
-def _render_collection(error=None, status_code=200, category=None):
+def _render_collection(error=None, status_code=200, category=None, sort=None, q=""):
     """Render the current user's collection ONLY (scoped by current_user.id).
 
-    `category` optionally narrows the view to one category; anything not in
-    db.CATEGORIES is ignored and the whole collection is shown."""
+    `category` narrows the list to one category, `q` searches it and `sort`
+    reorders it; unknown values are ignored. The totals, graph and top lists
+    always describe the whole collection."""
     try:
-        bottles = db.get_active_bottles(current_user.id)
+        everything = db.get_all_bottles(current_user.id)
+        bottles = [b for b in everything if b["status"] == "active"]
+        market = db.latest_market_values(current_user.id)
+        metrics = dashboard.all_metrics(bottles, market)
+        series = dashboard.weekly_series(db.price_history_rows(current_user.id), everything)
+
         active = category if category in db.CATEGORIES else None
+        sort = sort if sort in dashboard.SORT_KEYS else "brand"
+        q = (q or "").strip()[:100]
         # Counts come from the FULL collection so the filter tabs keep showing
         # every category's total while one of them is selected.
         present = category_sections(bottles)
-        shown = [c for c in present if active is None or c["key"] == active]
+        listed = [b for b in bottles
+                  if (active is None or _category_of(b) == active) and dashboard.matches(b, q)]
+        flat = None
+        sections = category_sections(listed)
+        if sort != "brand" and listed:
+            flat = dashboard.sort_groups(product_groups(listed), sort, metrics)
         html = render_template_string(
             INDEX_TEMPLATE,
-            cat_sections=shown,
+            cat_sections=sections,
+            flat_groups=flat,
             category_counts=[(c["key"], c["label"], c["count"]) for c in present],
             active_category=active,
             total_count=len(bottles),
+            listed_count=len(listed),
             show_categories=len(present) > 1,
             categories=db.CATEGORIES,
             volume_label=db.format_volume,
             standard_volume=db.DEFAULT_VOLUME_ML,
-            market=db.latest_market_values(current_user.id),
+            metrics=metrics,
+            group_info=lambda g: dashboard.group_info(g, metrics),
+            summary=dashboard.summary(bottles, metrics),
+            chart=dashboard.chart(series),
+            top_value=dashboard.top_valuable(bottles, metrics),
+            top_gain=dashboard.top_gainers(bottles, metrics),
+            sort=sort,
+            sorts=dashboard.SORTS,
+            q=q,
+            money=dashboard.money,
+            percent=dashboard.percent,
             url_labels=URL_LABELS,
             store_pick_premium=f"{pipeline.STORE_PICK_PREMIUM:g}",
             user_email=current_user.email,
@@ -369,7 +389,54 @@ def reset_password(token):
 @app.route("/collection")
 @login_required
 def collection():
-    return _render_collection(category=request.args.get("category"))
+    return _render_collection(category=request.args.get("category"),
+                              sort=request.args.get("sort"),
+                              q=request.args.get("q", ""))
+
+
+@app.route("/paid", methods=["GET", "POST"])
+@login_required
+def paid_prices():
+    """Every bottle with no price paid, on one screen. Nothing is saved unless
+    every filled box is a valid price; blank boxes are left for later."""
+    bottles = db.get_active_bottles(current_user.id)
+    missing = [b for b in bottles if dashboard.num(b["paid"]) is None]
+    entered, errors, saved = {}, {}, request.args.get("saved", type=int)
+    if request.method == "POST":
+        prices = {}
+        for b in missing:
+            bid = b["bottle_id"]
+            raw = request.form.get(f"paid__{bid}", "").strip()
+            entered[bid] = raw
+            try:
+                value = dashboard.parse_paid(raw)
+            except ValueError as e:
+                errors[bid] = str(e)
+                continue
+            if value is not None:
+                prices[bid] = value
+        if not errors:
+            n = db.set_paid_prices(current_user.id, prices)
+            return redirect(url_for("paid_prices", saved=n))
+    return render_template_string(
+        PAID_TEMPLATE, missing=missing, entered=entered, errors=errors, saved=saved,
+        total=len(bottles), volume_label=db.format_volume,
+        standard_volume=db.DEFAULT_VOLUME_ML, is_admin=current_user.is_admin,
+    ), (400 if errors else 200)
+
+
+@app.route("/export.csv")
+@login_required
+def export_csv():
+    """The signed-in user's active bottles, for insurance."""
+    bottles = db.get_active_bottles(current_user.id)
+    metrics = dashboard.all_metrics(bottles, db.latest_market_values(current_user.id))
+    resp = make_response(dashboard.export_csv(bottles, metrics))
+    resp.headers["Content-Type"] = "text/csv; charset=utf-8"
+    resp.headers["Content-Disposition"] = (
+        f'attachment; filename="bottle-collection-{date.today().isoformat()}.csv"')
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.route("/edit/<bottle_id>", methods=["POST"])
@@ -426,6 +493,10 @@ def edit(bottle_id):
     # Keep the category filter the user was looking at across the save.
     back = request.form.get("return_category", "").strip()
     args = {"category": back} if back in db.CATEGORIES else {}
+    if request.form.get("return_sort") in dashboard.SORT_KEYS[1:]:
+        args["sort"] = request.form["return_sort"]
+    if request.form.get("return_q", "").strip():
+        args["q"] = request.form["return_q"].strip()[:100]
     return redirect(url_for("collection", **args)
                     + f"#{target.get('product_key') or bottle_id}")
 
@@ -449,6 +520,7 @@ def urls():
         URLS_TEMPLATE,
         bottles=db.get_active_bottles(current_user.id),
         url_labels=URL_LABELS,
+        is_admin=current_user.is_admin,
     )
 
 
@@ -495,29 +567,30 @@ BASE_CSS = """
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  background: #0a0604; color: #f4e4c1; line-height: 1.5;
+  background-color: #0e0906; color: #f7ead0; line-height: 1.5;
   min-height: 100vh; padding-bottom: 40px; -webkit-text-size-adjust: 100%;
 }
 .container { max-width: 640px; margin: 0 auto; padding: 16px 14px 40px; }
-header { text-align: center; padding: 22px 0 12px; }
+header { text-align: center; padding: 10px 0 4px; }
 h1 {
-  font-family: Georgia, serif; font-size: 30px; font-weight: 700;
+  font-family: Georgia, serif; font-size: 26px; font-weight: 700;
   color: #d4a574; letter-spacing: 1px; text-shadow: 0 2px 8px rgba(0,0,0,.6);
 }
-.subtitle { color: #a08770; font-size: 12px; text-transform: uppercase; letter-spacing: 3px; margin-top: 2px; }
-.nav { display: flex; gap: 10px; justify-content: center; margin: 12px 0 18px; }
+.subtitle { color: #c9b299; font-size: 12px; text-transform: uppercase; letter-spacing: 3px; margin-top: 2px; }
+.nav { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 0 16px; }
 .nav a {
-  flex: 1; max-width: 220px; text-align: center; text-decoration: none;
+  display: flex; align-items: center; justify-content: center; min-height: 44px;
+  text-align: center; text-decoration: none; white-space: nowrap;
   color: #f4e4c1; background: rgba(45,26,14,.85);
   border: 1px solid rgba(212,165,116,.3); border-radius: 10px;
-  padding: 12px; font-size: 14px; font-weight: 600;
+  padding: 8px 6px; font-size: 14px; font-weight: 600;
 }
 .nav a.active { background: #5a3318; border-color: rgba(212,165,116,.6); }
 .banner {
   background: rgba(90,30,30,.85); border: 1px solid #e88686; color: #ffd6d6;
   border-radius: 10px; padding: 12px 14px; margin-bottom: 16px; font-size: 14px;
 }
-.empty { text-align: center; color: #a08770; font-style: italic; font-size: 15px;
+.empty { text-align: center; color: #c9b299; font-style: italic; font-size: 15px;
   padding: 48px 20px; border: 1px dashed rgba(160,135,112,.35);
   border-radius: 14px; margin-top: 20px; }
 .welcome-head { font-family: Georgia, serif; font-style: normal; font-size: 22px;
@@ -541,18 +614,18 @@ h1 {
 .cat-header {
   display: flex; align-items: baseline; gap: 8px;
   font-family: Georgia, serif; font-size: 12px; font-weight: 700;
-  color: #a08770; letter-spacing: 2px; text-transform: uppercase;
+  color: #c9b299; letter-spacing: 2px; text-transform: uppercase;
   margin: 30px 2px 2px;
 }
 .vol-badge {
-  display: inline-block; margin-left: 6px; font-size: 10.5px; font-weight: 700;
+  display: inline-block; margin-left: 6px; font-size: 12px; font-weight: 700;
   color: #f0d9a8; background: rgba(140,90,30,.5);
   border: 1px solid rgba(212,165,116,.45); border-radius: 5px;
   padding: 1px 6px; letter-spacing: .5px; vertical-align: 1px;
 }
-.fld-hint { font-size: 11px; color: #6b5544; margin-top: 4px; }
+.fld-hint { font-size: 12px; color: #ab947e; margin-top: 4px; }
 .brand-count {
-  font-size: 11px; font-weight: 700; color: #a08770;
+  font-size: 12px; font-weight: 700; color: #c9b299;
   background: rgba(212,165,116,.12); border: 1px solid rgba(212,165,116,.28);
   border-radius: 5px; padding: 1px 7px; letter-spacing: 0;
 }
@@ -561,19 +634,19 @@ h1 {
   border: 1px solid rgba(212,165,116,.18); border-radius: 14px;
   padding: 18px; margin-bottom: 16px; box-shadow: 0 6px 20px rgba(0,0,0,.4);
 }
-.card-name { font-family: Georgia, serif; font-size: 19px; font-weight: 600; color: #f4e4c1; }
+.card-name { font-family: Georgia, serif; font-size: 17px; line-height: 1.35; font-weight: 700; color: #f7ead0; }
 .qty-badge {
   font-size: 12px; font-weight: 700; color: #d4a574;
   background: rgba(212,165,116,.15); border: 1px solid rgba(212,165,116,.3);
   border-radius: 5px; padding: 2px 8px; vertical-align: middle; margin-left: 6px;
 }
-.card-sub { color: #a08770; font-size: 12px; margin: 2px 0 12px; letter-spacing: .5px; }
+.card-sub { color: #c9b299; font-size: 12px; margin: 2px 0 12px; letter-spacing: .5px; }
 .market-row { display: flex; justify-content: space-between; align-items: baseline;
   padding: 10px 0 14px; border-bottom: 1px solid rgba(212,165,116,.12); margin-bottom: 14px; }
 .market-val { font-family: Georgia, serif; font-size: 26px; color: #d4a574; font-weight: 700; }
-.market-lbl { font-size: 11px; color: #a08770; text-transform: uppercase; letter-spacing: 1.5px; }
+.market-lbl { font-size: 12px; color: #c9b299; text-transform: uppercase; letter-spacing: 1.5px; }
 .market-est { font-size: 12px; color: #c9a27a; font-style: italic; margin-top: 2px; }
-.market-est-x { color: #a08770; font-style: normal; }
+.market-est-x { color: #c9b299; font-style: normal; }
 .action-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 4px; }
 .action-form { display: flex; gap: 4px; align-items: center; }
 .btn-action {
@@ -589,7 +662,7 @@ h1 {
   padding: 10px 8px; font-size: 15px; -webkit-appearance: none;
 }
 .edit-pane { margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(212,165,116,.12); }
-label.fld { display: block; font-size: 11px; color: #a08770;
+label.fld { display: block; font-size: 12px; color: #c9b299;
   text-transform: uppercase; letter-spacing: 1px; font-weight: 600; margin: 12px 0 4px; }
 input[type=text], input[type=number], input[type=email], input[type=password], select, textarea {
   width: 100%; background: #1a0f08; color: #f4e4c1;
@@ -610,13 +683,89 @@ button {
 .verify-ok { color: #b8e986; } .verify-bad { color: #e88686; }
 .grp-details { margin-top: 10px; }
 .grp-summary {
-  color: #a08770; font-size: 13px; cursor: pointer; list-style: none;
+  color: #c9b299; font-size: 13px; cursor: pointer; list-style: none;
   font-weight: 600; padding: 8px 0; border-top: 1px solid rgba(212,165,116,.1);
 }
 .grp-summary::-webkit-details-marker { display: none; }
 .bottle-unit { padding: 10px 0 4px; border-top: 1px solid rgba(212,165,116,.08); }
-.unit-meta { color: #a08770; font-size: 12px; margin-bottom: 8px; }
-footer { text-align: center; color: #6b5544; font-size: 11px; padding: 20px 0; }
+.unit-meta { color: #c9b299; font-size: 12px; margin-bottom: 8px; }
+footer { text-align: center; color: #ab947e; font-size: 12px; padding: 20px 0; }
+.subtitle { overflow-wrap: anywhere; letter-spacing: 1px; text-transform: none; font-size: 13px; }
+.card { overflow-wrap: anywhere; }
+input[type=search] { width: 100%; background: #1a0f08; color: #f7ead0; border: 1px solid rgba(212,165,116,.45);
+  border-radius: 10px; padding: 12px; font-size: 16px; -webkit-appearance: none; }
+input::placeholder { color: #ab947e; }
+.action-form input.sale-input { width: 88px; }
+.btn-action { min-height: 44px; }
+a { color: #e6bd8a; }
+
+/* summary, graph, top lists */
+.panel { background: #1c120b; border: 1px solid rgba(212,165,116,.3); border-radius: 14px;
+  padding: 16px; margin-bottom: 14px; }
+.panel h2 { font-size: 13px; letter-spacing: 1.5px; text-transform: uppercase; color: #c9b299; margin-bottom: 8px; }
+.hero { font-family: Georgia, serif; font-size: 42px; line-height: 1.1; font-weight: 700; color: #f7ead0; }
+.note { font-size: 13px; color: #c9b299; margin-top: 6px; }
+.stats { display: grid; grid-template-columns: .7fr 1fr 1.3fr; gap: 8px; margin-top: 14px;
+  padding-top: 12px; border-top: 1px solid rgba(212,165,116,.2); }
+.stat-lbl { font-size: 12px; color: #c9b299; }
+.stat-val { font-size: 19px; font-weight: 700; color: #f7ead0; font-variant-numeric: tabular-nums; }
+.stat-sub { font-size: 12px; color: #c9b299; }
+.up { color: #9fdc8f; } .down { color: #ffa08c; }
+.panel-links { display: flex; gap: 8px; margin-top: 14px; }
+.panel-links a { flex: 1; display: flex; align-items: center; justify-content: center; min-height: 44px;
+  text-align: center; text-decoration: none; border-radius: 10px; font-size: 14px; font-weight: 600;
+  color: #f7ead0; background: #5a3318; border: 1px solid rgba(212,165,116,.55); padding: 8px; }
+.chart { display: block; width: 100%; height: auto; }
+.chart .grid { stroke: rgba(212,165,116,.18); stroke-width: 1; }
+.chart text { fill: #c9b299; font-size: 11px; font-family: inherit; }
+.chart text.val { fill: #f7ead0; font-size: 13px; font-weight: 700;
+  paint-order: stroke; stroke: #1c120b; stroke-width: 5px; }
+.chart .line { fill: none; stroke: #c98500; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .area { fill: rgba(201,133,0,.14); }
+.chart .dot { fill: #c98500; stroke: #1c120b; stroke-width: 2; }
+.chart .hit { fill: transparent; cursor: pointer; }
+.readout { font-size: 13px; color: #f7ead0; min-height: 20px; text-align: center; }
+table.weeks { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 6px; }
+table.weeks td, table.weeks th { text-align: right; padding: 5px 0; border-bottom: 1px solid rgba(212,165,116,.15); }
+table.weeks td:first-child, table.weeks th:first-child { text-align: left; }
+summary.more { cursor: pointer; font-size: 13px; color: #e6bd8a; padding: 10px 0 4px; }
+ol.top { list-style: none; }
+ol.top li { display: flex; gap: 10px; align-items: baseline; padding: 9px 0;
+  border-top: 1px solid rgba(212,165,116,.15); }
+ol.top .rank { width: 16px; color: #c9b299; font-size: 13px; flex: none; }
+ol.top a { flex: 1; min-width: 0; color: #f7ead0; text-decoration: none; font-size: 14px; }
+ol.top .amt { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
+ol.top small { display: block; font-size: 12px; color: #c9b299; font-weight: 400; }
+
+/* search and sort */
+.toolbar { margin: 6px 0 10px; scroll-margin-top: 8px; }
+.toolbar .row { display: flex; gap: 8px; margin-bottom: 8px; }
+.toolbar .row > input, .toolbar .row > select { flex: 1; min-width: 0; }
+.toolbar button { background: #5a3318; color: #f7ead0; border: 1px solid rgba(212,165,116,.55); padding: 10px 16px; }
+.result-note { font-size: 13px; color: #c9b299; margin: 0 2px 10px; }
+
+/* bottle card figures */
+.figures { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 8px 0 10px; }
+.figures > div:last-child { text-align: right; }
+.fig-val { font-family: Georgia, serif; font-size: 26px; font-weight: 700; color: #f7ead0; line-height: 1.2; }
+.fig-sub { font-size: 12px; color: #c9b299; }
+.tags { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 12px; margin-bottom: 12px;
+  border-bottom: 1px solid rgba(212,165,116,.18); }
+.tag { font-size: 12px; color: #c9b299; border: 1px solid rgba(212,165,116,.3); border-radius: 999px; padding: 2px 9px; }
+.tag.warn { color: #ffd479; border-color: #b98a2e; background: rgba(185,138,46,.14); font-weight: 700; }
+
+/* paid prices */
+.paid-row { display: grid; grid-template-columns: 1fr 108px; gap: 10px; align-items: center;
+  padding: 12px 0; border-top: 1px solid rgba(212,165,116,.18); }
+.paid-row label { font-size: 14px; color: #f7ead0; }
+.paid-row small { display: block; font-size: 12px; color: #c9b299; }
+.paid-row .err { grid-column: 1 / -1; color: #ffa08c; font-size: 13px; }
+.paid-row input[aria-invalid=true] { border-color: #ffa08c; }
+.save-bar { position: sticky; bottom: 0; padding: 10px 0 calc(10px + env(safe-area-inset-bottom));
+  background: #0e0906; }
+.save-bar .btn-primary { margin-top: 0; min-height: 48px; }
+.ok-banner { background: #1f3a1c; border: 1px solid #7fbf73; color: #dff5d8; border-radius: 10px;
+  padding: 12px 14px; margin-bottom: 14px; font-size: 14px; }
 """
 
 
@@ -624,12 +773,13 @@ footer { text-align: center; color: #6b5544; font-size: 11px; padding: 20px 0; }
 # Cormorant Garamond (loaded via <link> in each template head) for the display type.
 PREMIUM_CSS = """
 * { box-sizing: border-box; margin: 0; padding: 0; }
+html { background: #0b0705; }
+/* The glow is a fixed layer sized to the screen. Painted on the body it was up
+   to 1100px wide and stretched with the page's height on a phone. */
+body::before { content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  background: radial-gradient(circle at 50% 0, rgba(201,165,104,.13), transparent 70vmin); }
 body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  background:
-    radial-gradient(1100px 560px at 50% -12%, rgba(201,165,104,.12), transparent 60%),
-    radial-gradient(900px 700px at 50% 120%, rgba(201,165,104,.05), transparent 55%),
-    #0b0705;
   color: #e8dcc8; min-height: 100vh; line-height: 1.65;
   display: flex; align-items: center; justify-content: center; padding: 40px 22px;
   -webkit-font-smoothing: antialiased;
@@ -647,7 +797,7 @@ body {
   color: #c9a568; font-size: 10px; background: #0b0705; padding: 0 9px; }
 .lead { font-family: "Cormorant Garamond", Georgia, serif; font-style: italic; font-size: 23px;
   color: #ddc9a6; margin-bottom: 12px; }
-.sub { font-size: 15px; color: #9a8a72; max-width: 430px; margin: 0 auto 34px; }
+.sub { font-size: 15px; color: #c6b79d; max-width: 430px; margin: 0 auto 34px; }
 .cta {
   display: inline-block; text-decoration: none; font-size: 12.5px; letter-spacing: 2.5px;
   text-transform: uppercase; font-weight: 700; color: #0b0705;
@@ -655,14 +805,14 @@ body {
   padding: 17px 36px; border-radius: 2px; box-shadow: 0 10px 34px rgba(201,165,104,.20);
 }
 .cta:hover { filter: brightness(1.06); }
-.secondary { display: block; margin-top: 22px; font-size: 13px; letter-spacing: .4px; color: #9a8a72; }
+.secondary { display: block; margin-top: 22px; font-size: 13px; letter-spacing: .4px; color: #c6b79d; }
 .secondary a { color: #c9a568; text-decoration: none; border-bottom: 1px solid rgba(201,165,104,.4); padding-bottom: 1px; }
-.footnote { margin-top: 48px; font-size: 11px; letter-spacing: 2.5px; text-transform: uppercase; color: #6b5c46; }
+.footnote { margin-top: 48px; font-size: 12px; letter-spacing: 2.5px; text-transform: uppercase; color: #ab9b7f; }
 .card { margin: 28px auto 0; max-width: 400px; text-align: left; background: rgba(20,14,9,.6);
   border: 1px solid rgba(201,165,104,.18); border-radius: 6px; padding: 26px 24px;
   box-shadow: 0 22px 60px rgba(0,0,0,.5); }
-.card .fld { display: block; font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase;
-  color: #9a8a72; margin: 14px 0 6px; font-weight: 600; }
+.card .fld { display: block; font-size: 12px; letter-spacing: 1.5px; text-transform: uppercase;
+  color: #c6b79d; margin: 14px 0 6px; font-weight: 600; }
 .card .fld:first-child { margin-top: 0; }
 .card input { width: 100%; background: #0b0705; color: #e8dcc8; border: 1px solid rgba(201,165,104,.25);
   border-radius: 4px; padding: 13px 12px; font-size: 16px; -webkit-appearance: none; }
@@ -673,7 +823,7 @@ body {
 .btn:hover { filter: brightness(1.06); }
 .banner { background: rgba(90,30,30,.55); border: 1px solid rgba(232,134,134,.5); color: #f3c9c9;
   border-radius: 4px; padding: 11px 13px; margin-bottom: 6px; font-size: 13px; }
-.alt { text-align: center; margin-top: 18px; font-size: 13px; color: #9a8a72; }
+.alt { text-align: center; margin-top: 18px; font-size: 13px; color: #c6b79d; }
 .alt a { color: #c9a568; }
 @media (max-width: 480px) { .wordmark { font-size: 46px; } .lead { font-size: 20px; } }
 """
@@ -697,6 +847,8 @@ _ACTION_MACRO = """
 <div id="edit_{{ b.bottle_id }}" class="edit-pane" style="display:none">
   <form method="post" action="{{ url_for('edit', bottle_id=b.bottle_id) }}">
     <input type="hidden" name="return_category" value="{{ active_category or '' }}">
+    <input type="hidden" name="return_sort" value="{{ sort or '' }}">
+    <input type="hidden" name="return_q" value="{{ q or '' }}">
     <label class="fld" for="paid_{{ b.bottle_id }}">Paid ($)</label>
     <input type="number" step="0.01" inputmode="decimal" id="paid_{{ b.bottle_id }}"
            name="paid" value="{{ b.paid }}" placeholder="what you paid">
@@ -852,7 +1004,7 @@ WELCOME_TEMPLATE = """<!DOCTYPE html>
 <style>""" + PREMIUM_CSS + """
 .wordmark.headline { font-size: 46px; line-height: 1.1; }
 @media (max-width: 480px) { .wordmark.headline { font-size: 34px; } }
-.signed { display: block; margin-top: 34px; font-size: 13px; color: #9a8a72; letter-spacing: .3px; }
+.signed { display: block; margin-top: 34px; font-size: 13px; color: #c6b79d; letter-spacing: .3px; }
 </style>
 </head>
 <body>
@@ -886,7 +1038,7 @@ _ACCOUNT_HEAD = """<!DOCTYPE html>
 .link-box { word-break: break-all; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px;
   background: #0b0705; border: 1px solid rgba(201,165,104,.35); border-radius: 4px; padding: 12px;
   color: #e9d3a3; user-select: all; }
-.hint { font-size: 12.5px; color: #9a8a72; margin-top: 10px; line-height: 1.5; }
+.hint { font-size: 12.5px; color: #c6b79d; margin-top: 10px; line-height: 1.5; }
 </style>
 </head>
 <body>
@@ -961,13 +1113,200 @@ RESET_TEMPLATE = ("{% set page_title = 'Set a new password' %}" + _ACCOUNT_HEAD 
       {% endif %}
 """ + _ACCOUNT_FOOT)
 
+_NAV_MACRO = """
+{% macro nav(here) %}
+<nav class="nav">
+  <a href="{{ url_for('collection') }}"{% if here == 'bottles' %} class="active"{% endif %}>Bottles</a>
+  <a href="{{ url_for('paid_prices') }}"{% if here == 'paid' %} class="active"{% endif %}>Paid prices</a>
+  <a href="{{ url_for('urls') }}"{% if here == 'urls' %} class="active"{% endif %}>URL Tool</a>
+  <a href="{{ url_for('change_password') }}">Password</a>
+  {% if is_admin %}<a href="{{ url_for('admin_reset_link') }}">Reset links</a>{% endif %}
+  <a href="{{ url_for('logout') }}">Log out</a>
+</nav>
+{% endmacro %}
+"""
+
+_DASHBOARD = """
+{% if summary and summary.count %}
+<section class="panel" aria-label="Collection summary">
+  <h2>Collection value</h2>
+  <div class="hero">{{ money(summary.total_value) }}</div>
+  <div class="note">{{ summary.valued }} of {{ summary.count }} bottles priced
+    {%- if summary.estimates %}, {{ summary.estimates }} as store-pick estimates{% endif %}
+    {%- if summary.limited %}. {{ summary.limited }} rest on a single source{% endif %}.</div>
+  <div class="stats">
+    <div><div class="stat-lbl">Bottles</div><div class="stat-val">{{ summary.count }}</div></div>
+    <div><div class="stat-lbl">Total paid</div><div class="stat-val">{{ money(summary.total_paid) }}</div>
+      <div class="stat-sub">{{ summary.paid_count }} bottles</div></div>
+    <div><div class="stat-lbl">Gain / loss</div>
+      <div class="stat-val {% if summary.gain is not none %}{{ 'down' if summary.gain < 0 else 'up' }}{% endif %}">{{ money(summary.gain, signed=True) }}</div>
+      <div class="stat-sub">{{ percent(summary.gain_pct) }}</div></div>
+  </div>
+  <div class="note">
+    {% if summary.compared %}Gain/loss compares only the {{ summary.compared }} bottles with both a paid
+    price and a value: paid {{ money(summary.compared_paid) }}, now {{ money(summary.compared_value) }}.
+    {% else %}Gain/loss appears once a bottle has both a paid price and a value.{% endif %}
+    Values are asking prices, not completed sales.</div>
+  <div class="panel-links">
+    {% if summary.missing_paid %}<a href="{{ url_for('paid_prices') }}">Add {{ summary.missing_paid }} missing prices</a>{% endif %}
+    <a href="{{ url_for('export_csv') }}">Download CSV</a>
+  </div>
+</section>
+
+<section class="panel" id="history">
+  <h2>Value by week</h2>
+  {% if chart %}
+  <svg class="chart" viewBox="0 0 {{ chart.width }} {{ chart.height }}" role="img"
+       aria-label="Collection value by week, {{ chart.last.amount }} in the week of {{ chart.last.label }}">
+    {% for t in chart.ticks %}
+    <line class="grid" x1="{{ chart.left }}" x2="{{ chart.right }}" y1="{{ t.y }}" y2="{{ t.y }}"></line>
+    <text x="{{ chart.left - 6 }}" y="{{ t.y + 4 }}" text-anchor="end">{{ t.label }}</text>
+    {% endfor %}
+    {% if chart.area %}<path class="area" d="{{ chart.area }}"></path>
+    <path class="line" d="{{ chart.line }}"></path>{% endif %}
+    {% for p in chart.points %}
+    <circle class="dot" cx="{{ p.x }}" cy="{{ p.y }}" r="{{ 6 if chart.single else 4 }}"></circle>
+    <circle class="hit" cx="{{ p.x }}" cy="{{ p.y }}" r="14" data-say="Week of {{ p.label }}: {{ p.amount }} from {{ p.bottles }} bottles"><title>Week of {{ p.label }}: {{ p.amount }} from {{ p.bottles }} bottles</title></circle>
+    {% endfor %}
+    <text class="val" x="{{ chart.last.x }}" y="{{ chart.last.y - 12 }}"
+          text-anchor="{{ 'middle' if chart.single else 'end' }}">{{ chart.last.amount }}</text>
+    <text x="{{ chart.first.x }}" y="{{ chart.base + 18 }}"
+          text-anchor="{{ 'middle' if chart.single else 'start' }}">{{ chart.first.label }}</text>
+    {% if not chart.single %}<text x="{{ chart.last.x }}" y="{{ chart.base + 18 }}" text-anchor="end">{{ chart.last.label }}</text>{% endif %}
+  </svg>
+  <div class="readout" id="readout" aria-live="polite"></div>
+  {% if chart.single %}
+  <div class="note">First week of tracking. The line starts once prices have been collected in a second week.</div>
+  {% else %}
+  <div class="note">{{ money(chart.change, signed=True) }} since {{ chart.first.label }}. Bottles priced for the first time also raise the line.</div>
+  {% endif %}
+  <details>
+    <summary class="more">Show the numbers</summary>
+    <table class="weeks">
+      <tr><th>Week of</th><th>Bottles priced</th><th>Value</th></tr>
+      {% for p in chart.points|reverse %}<tr><td>{{ p.label }}, {{ p.week.year }}</td><td>{{ p.bottles }}</td><td>{{ p.amount }}</td></tr>{% endfor %}
+    </table>
+  </details>
+  {% else %}
+  <div class="note">No prices collected yet. The graph starts with the first pricing run.</div>
+  {% endif %}
+</section>
+
+{% if top_value %}
+<section class="panel">
+  <h2>Most valuable</h2>
+  <ol class="top">
+    {% for r in top_value %}
+    <li><span class="rank">{{ loop.index }}</span>
+      <a href="#{{ r.anchor }}">{{ r.name }}<small>{% if r.proof %}{{ r.proof }} proof{% endif %}{% if r.units > 1 %} &middot; you have {{ r.units }}{% endif %}{% if r.limited %} &middot; limited data{% endif %}</small></a>
+      <span class="amt">{{ money(r.value) }}{% if r.is_estimate %}<small>estimate</small>{% endif %}</span></li>
+    {% endfor %}
+  </ol>
+</section>
+{% endif %}
+
+<section class="panel">
+  <h2>Biggest gainers</h2>
+  {% if top_gain %}
+  <ol class="top">
+    {% for r in top_gain %}
+    <li><span class="rank">{{ loop.index }}</span>
+      <a href="#{{ r.anchor }}">{{ r.name }}<small>paid {{ money(r.paid) }}, now {{ money(r.value) }}{% if r.is_estimate %} (estimate){% endif %}{% if r.limited %} &middot; limited data{% endif %}</small></a>
+      <span class="amt up">{{ money(r.gain, signed=True) }}<small>{{ percent(r.gain_pct) }}</small></span></li>
+    {% endfor %}
+  </ol>
+  {% else %}
+  <div class="note">Nothing to show yet. Add paid prices to see which bottles have gained.</div>
+  {% endif %}
+</section>
+{% endif %}
+"""
+
+_CARD_MACRO = """
+{% macro figures(m) %}
+<div class="figures">
+  <div>
+    <div class="fig-sub">{{ 'Estimated value' if m.is_estimate else 'Asking value' }}</div>
+    <div class="fig-val">{{ money(m.value) }}</div>
+    {% if m.is_estimate %}<div class="fig-sub">Store pick: {{ money(m.market) }} &times; {{ m.premium }}</div>{% endif %}
+  </div>
+  <div>
+    <div class="fig-sub">Gain / loss</div>
+    {% if m.gain is not none %}
+    <div class="fig-val {{ 'down' if m.gain < 0 else 'up' }}">{{ money(m.gain, signed=True) }}</div>
+    <div class="fig-sub">{{ percent(m.gain_pct) }}{% if m.units is defined and m.units > 1 %} &middot; {{ m.gain_units }} of {{ m.units }} bottles{% elif m.paid is not none %} on {{ money(m.paid) }}{% endif %}</div>
+    {% else %}
+    <div class="fig-val">&mdash;</div>
+    <div class="fig-sub">{% if (m.any_paid if m.any_paid is defined else m.paid is not none) %}no value yet{% else %}<a href="{{ url_for('paid_prices') }}">add price paid</a>{% endif %}</div>
+    {% endif %}
+  </div>
+</div>
+{% endmacro %}
+
+{% macro bottle_card(grp) %}
+{% set b0 = grp[0] %}
+{% set count = grp|length %}
+{% set info = group_info(grp) %}
+<div class="card" id="{{ b0.product_key or b0.bottle_id }}">
+  <div class="card-name">
+    {{ b0.name }}
+    {% if count > 1 %}<span class="qty-badge">&times;{{ count }}</span>{% endif %}
+  </div>
+  <div class="card-sub">
+    {{ b0.proof or '&mdash;' }}{% if b0.proof %} proof{% endif %}
+    {%- if b0.batch %} &middot; Batch {{ b0.batch }}{% endif %}
+    {#- Volume is shown only when it is NOT the 750ml standard. For a
+        multi-bottle group it goes on each unit below instead, since a group
+        can mix sizes (product_key ignores volume). #}
+    {%- if count == 1 and b0.volume_ml != standard_volume %}
+      <span class="vol-badge">{{ volume_label(b0.volume_ml) }}</span>
+    {%- endif %}
+    {%- if count == 1 and b0.bottle_code %} &middot; {{ b0.bottle_code }}{% endif %}
+  </div>
+  {{ figures(info) }}
+  <div class="tags">
+    {% if info.value is none %}<span class="tag">no price yet</span>
+    {% elif info.limited %}<span class="tag warn" title="Only one price source, so treat the value with caution.">limited data</span>
+    {% else %}<span class="tag">{{ info.sources }} sources</span>{% endif %}
+    {% if info.priced_label %}<span class="tag">priced {{ info.priced_label }}</span>{% endif %}
+    {% if b0.msrp %}<span class="tag">MSRP {{ money(b0.msrp|float) }}</span>{% endif %}
+  </div>
+
+  {% if count == 1 %}
+    {{ bottle_actions(b0) }}
+  {% else %}
+    <details class="grp-details">
+      <summary class="grp-summary">{{ count }} bottles &mdash; tap to pick one</summary>
+      {% for b in grp %}
+      {% set m = metrics[b.bottle_id] %}
+      <div class="bottle-unit" id="{{ b.bottle_id }}">
+        <div class="unit-meta">
+          <strong style="color:#e8d5b0">{% if m.paid is not none %}{{ money(m.paid) }} paid{% else %}no cost logged{% endif %}</strong>
+          &middot; {{ money(m.value) }} value
+          {%- if m.gain is not none %} &middot; <span class="{{ 'down' if m.gain < 0 else 'up' }}">{{ money(m.gain, signed=True) }}</span>{% endif %}
+          {%- if m.limited %} &middot; limited data{% endif %}
+          {%- if b.volume_ml != standard_volume %}
+            <span class="vol-badge">{{ volume_label(b.volume_ml) }}</span>
+          {%- endif %}
+          {%- if b.date_acquired %} &middot; {{ b.date_acquired }}{% endif %}
+          {%- if b.bottle_code %}<br>{{ b.bottle_code }}{% endif %}
+        </div>
+        {{ bottle_actions(b) }}
+      </div>
+      {% endfor %}
+    </details>
+  {% endif %}
+</div>
+{% endmacro %}
+"""
+
 INDEX_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#1a0f08">
-<title>Bourbon Hunter · Collection</title>
+<title>Love My Bourbons · Collection</title>
 <style>""" + BASE_CSS + """</style>
 </head>
 <body>
@@ -977,28 +1316,40 @@ INDEX_TEMPLATE = """<!DOCTYPE html>
     <div class="subtitle">{{ user_email }}</div>
   </header>
 
-  <nav class="nav">
-    <a href="{{ url_for('collection') }}" class="active">Bottles</a>
-    <a href="{{ url_for('urls') }}">URL Tool</a>
-    {% if is_admin %}<a href="{{ url_for('admin_reset_link') }}">Reset links</a>{% endif %}
-    <a href="{{ url_for('change_password') }}">Password</a>
-    <a href="{{ url_for('logout') }}">Log out</a>
-  </nav>
+""" + _NAV_MACRO + """
+  {{ nav('bottles') }}
+  {% if error %}<div class="banner">{{ error }}</div>{% endif %}
+""" + _DASHBOARD + """
+  {% if total_count %}
+  <form class="toolbar" id="bottles" method="get" action="{{ url_for('collection') }}#bottles" role="search">
+    <div class="row">
+      <input type="search" name="q" value="{{ q or '' }}" placeholder="Search name, proof, batch" aria-label="Search bottles">
+      <button type="submit">Search</button>
+    </div>
+    <div class="row">
+      <select name="sort" aria-label="Sort bottles" onchange="this.form.submit()">
+        {% for key, label in sorts %}<option value="{{ key }}"{% if sort == key %} selected{% endif %}>Sort by: {{ label }}</option>{% endfor %}
+      </select>
+    </div>
+    {% if active_category %}<input type="hidden" name="category" value="{{ active_category }}">{% endif %}
+  </form>
+  {% endif %}
 
   {% if show_categories %}
   <div class="cat-filter">
-    <a href="{{ url_for('collection') }}"
+    <a href="{{ url_for('collection', sort=sort if sort != 'brand' else none, q=q or none) }}#bottles"
        class="{% if not active_category %}active{% endif %}">All
        <span class="brand-count">{{ total_count }}</span></a>
     {% for key, label, cnt in category_counts %}
-    <a href="{{ url_for('collection', category=key) }}"
+    <a href="{{ url_for('collection', category=key, sort=sort if sort != 'brand' else none, q=q or none) }}#bottles"
        class="{% if active_category == key %}active{% endif %}">{{ label }}
        <span class="brand-count">{{ cnt }}</span></a>
     {% endfor %}
   </div>
   {% endif %}
 
-  {% if error %}<div class="banner">{{ error }}</div>{% endif %}
+  {% if q %}<div class="result-note">{{ listed_count }} of {{ total_count }} bottles match "{{ q }}".
+    <a href="{{ url_for('collection') }}#bottles">Clear search</a></div>{% endif %}
 
   {% if not cat_sections %}
     {% if total_count == 0 and not is_admin %}
@@ -1007,6 +1358,8 @@ INDEX_TEMPLATE = """<!DOCTYPE html>
         <div class="welcome-head">Stay tuned, my Bourbon friend.</div>
         You're on the list. Bottle intake opens soon &mdash; you'll be the first to know.
       </div>
+    {% elif q %}
+      <div class="empty">No bottles match your search.</div>
     {% elif active_category %}
       <div class="empty">No active bottles in this category.<br>
         <a href="{{ url_for('collection') }}" style="color:#d4a574">Show all bottles</a></div>
@@ -1015,93 +1368,30 @@ INDEX_TEMPLATE = """<!DOCTYPE html>
     {% endif %}
   {% endif %}
 
-""" + _ACTION_MACRO + """
+""" + _ACTION_MACRO + _CARD_MACRO + """
 
+  {% if flat_groups is not none %}
+    {% for grp in flat_groups %}{{ bottle_card(grp) }}{% endfor %}
+  {% else %}
   {% for cat in cat_sections %}
   {% if show_categories %}
   <div class="cat-header">{{ cat.label }} <span class="brand-count">{{ cat.count }}</span></div>
   {% endif %}
   {% for section in cat.sections %}
   <div class="brand-header">{{ section.brand }} <span class="brand-count">{{ section.groups|length }}</span></div>
-  {% for grp in section.groups %}
-  {% set b0 = grp[0] %}
-  {% set count = grp|length %}
-  {% set snap = market.get(b0.bottle_id) %}
-
-  <div class="card" id="{{ b0.product_key or b0.bottle_id }}">
-    <div class="card-name">
-      {{ b0.name }}
-      {% if count > 1 %}<span class="qty-badge">&times;{{ count }}</span>{% endif %}
-    </div>
-    <div class="card-sub">
-      {{ b0.proof or '&mdash;' }}{% if b0.proof %} proof{% endif %}
-      {%- if b0.batch %} &middot; Batch {{ b0.batch }}{% endif %}
-      {#- Volume is shown only when it is NOT the 750ml standard. For a
-          multi-bottle group it goes on each unit below instead, since a group
-          can mix sizes (product_key ignores volume). #}
-      {%- if count == 1 and b0.volume_ml != standard_volume %}
-        <span class="vol-badge">{{ volume_label(b0.volume_ml) }}</span>
-      {%- endif %}
-      {%- if count == 1 and b0.bottle_code %} &middot; {{ b0.bottle_code }}{% endif %}
-    </div>
-
-    <div class="market-row">
-      <div>
-        <div class="market-lbl">Market value (asking)</div>
-        <div class="market-val">
-          {%- if snap and snap.market_value %}${{ '%.0f'|format(snap.market_value|float) }}
-          {%- else %}&mdash;{% endif %}
-        </div>
-        {%- if snap and snap.estimated_value %}
-        <div class="market-est" title="Standard-release median x{{ snap.pick_premium }} store-pick premium. An estimate, not a listed price.">
-          Store-pick est. ${{ '%.0f'|format(snap.estimated_value|float) }}
-          <span class="market-est-x">(x{{ snap.pick_premium }})</span>
-        </div>
-        {%- endif %}
-      </div>
-      <div style="text-align:center">
-        <div class="market-lbl">MSRP</div>
-        <div class="market-val" style="font-size:20px;color:#a08770">
-          {%- if b0.msrp %}${{ '%.0f'|format(b0.msrp|float) }}{% else %}&mdash;{% endif %}
-        </div>
-      </div>
-      <div style="text-align:right">
-        <div class="market-lbl">Sources</div>
-        <div class="market-val" style="font-size:18px">
-          {{ snap.sources_count if snap and snap.sources_count else '0' }}
-        </div>
-      </div>
-    </div>
-
-    {% if count == 1 %}
-      {{ bottle_actions(b0) }}
-    {% else %}
-      <details class="grp-details">
-        <summary class="grp-summary">{{ count }} bottles &mdash; tap to pick one</summary>
-        {% for b in grp %}
-        <div class="bottle-unit" id="{{ b.bottle_id }}">
-          <div class="unit-meta">
-            <strong style="color:#c9b896">{% if b.paid %}${{ '%.0f'|format(b.paid|float) }} paid{% else %}no cost logged{% endif %}</strong>
-            {%- if b.volume_ml != standard_volume %}
-              <span class="vol-badge">{{ volume_label(b.volume_ml) }}</span>
-            {%- endif %}
-            {%- if b.date_acquired %} &middot; {{ b.date_acquired }}{% endif %}
-            {%- if b.bottle_code %}<br><span style="font-size:11px;color:#6b5544">{{ b.bottle_code }}</span>{% endif %}
-          </div>
-          {{ bottle_actions(b) }}
-        </div>
-        {% endfor %}
-      </details>
-    {% endif %}
-  </div>
+  {% for grp in section.groups %}{{ bottle_card(grp) }}{% endfor %}
   {% endfor %}
   {% endfor %}
-  {% endfor %}
+  {% endif %}
 
   <footer>Your collection &middot; private to your account</footer>
 </div>
 
 <script>
+document.querySelectorAll('.chart .hit').forEach(function (c) {
+  c.addEventListener('pointerdown', show); c.addEventListener('pointerenter', show);
+  function show() { document.getElementById('readout').textContent = c.dataset.say; }
+});
 function toggleEdit(id) {
   var p = document.getElementById('edit_' + id);
   p.style.display = p.style.display === 'none' ? '' : 'none';
@@ -1138,12 +1428,8 @@ URLS_TEMPLATE = """<!DOCTYPE html>
     <h1>Love My Bourbons</h1>
     <div class="subtitle">Bulk URL Tool</div>
   </header>
-  <nav class="nav">
-    <a href="{{ url_for('collection') }}">Bottles</a>
-    <a href="{{ url_for('urls') }}" class="active">URL Tool</a>
-    <a href="{{ url_for('change_password') }}">Password</a>
-    <a href="{{ url_for('logout') }}">Log out</a>
-  </nav>
+""" + _NAV_MACRO + """
+  {{ nav('urls') }}
   {% if not bottles %}
     <div class="empty">No active bottles yet.</div>
   {% else %}
@@ -1164,6 +1450,51 @@ URLS_TEMPLATE = """<!DOCTYPE html>
   </form>
   {% endif %}
   <footer>Paste a listing URL per source &middot; the pipeline scrapes these directly</footer>
+</div>
+</body>
+</html>"""
+
+
+PAID_TEMPLATE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1a0f08">
+<title>Love My Bourbons · Paid prices</title>
+<style>""" + BASE_CSS + """</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <h1>Love My Bourbons</h1>
+    <div class="subtitle">What you paid</div>
+  </header>
+""" + _NAV_MACRO + """
+  {{ nav('paid') }}
+  {% if saved is not none %}<div class="ok-banner" role="status">Saved {{ saved }} price{{ '' if saved == 1 else 's' }}.</div>{% endif %}
+  {% if errors %}<div class="banner" role="alert">Nothing was saved. Fix the {{ errors|length }} marked below.</div>{% endif %}
+  {% if not missing %}
+    <div class="empty">{% if total %}Every bottle has a price paid.{% else %}No active bottles yet.{% endif %}<br>
+      <a href="{{ url_for('collection') }}">Back to your collection</a></div>
+  {% else %}
+  <p class="note">{{ missing|length }} of {{ total }} bottles have no price. Fill in the ones you know and leave
+    the rest blank. Enter 0 for a gift.</p>
+  <form method="post" action="{{ url_for('paid_prices') }}" novalidate>
+    {% for b in missing %}
+    <div class="paid-row">
+      <label for="p_{{ b.bottle_id }}">{{ b.name }}
+        <small>{% if b.proof %}{{ b.proof }} proof{% endif %}{% if b.volume_ml != standard_volume %} &middot; {{ volume_label(b.volume_ml) }}{% endif %}{% if b.bottle_code %} &middot; {{ b.bottle_code }}{% endif %}</small></label>
+      <input type="text" inputmode="decimal" id="p_{{ b.bottle_id }}" name="paid__{{ b.bottle_id }}"
+             value="{{ entered.get(b.bottle_id, '') }}" placeholder="$" autocomplete="off"
+             {% if errors.get(b.bottle_id) %}aria-invalid="true"{% endif %}>
+      {% if errors.get(b.bottle_id) %}<div class="err">{{ errors[b.bottle_id] }}</div>{% endif %}
+    </div>
+    {% endfor %}
+    <div class="save-bar"><button type="submit" class="btn-primary">Save prices</button></div>
+  </form>
+  {% endif %}
+  <footer>Private to your account</footer>
 </div>
 </body>
 </html>"""
