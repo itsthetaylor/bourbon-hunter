@@ -135,9 +135,14 @@ def test_change_password_validates_new(fake, new, confirm, msg):
 
 
 def test_change_password_success(fake):
-    r = client_as(2).post("/account/password", data={
+    c = client_as(2)
+    r = c.post("/account/password", data={
         "current_password": MEMBER_PW, "new_password": "brand-new-pw", "confirm_password": "brand-new-pw"})
-    assert r.status_code == 200 and "Password changed" in r.get_data(as_text=True)
+    # Signed out and sent to the sign-in screen, which says what happened.
+    assert r.status_code == 302 and r.headers["Location"].endswith("/login")
+    page = c.get("/login")
+    assert page.status_code == 200 and "Password changed" in page.get_data(as_text=True)
+    assert c.get("/account/password").status_code == 302
     assert auth.verify_password("brand-new-pw", fake.users[2]["password_hash"])
     assert not auth.verify_password(MEMBER_PW, fake.users[2]["password_hash"])
 

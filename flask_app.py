@@ -23,7 +23,7 @@ from datetime import date
 
 from flask import (
     Flask, request, redirect, url_for, render_template_string, abort, jsonify,
-    get_flashed_messages, make_response,
+    get_flashed_messages, make_response, flash,
 )
 from flask_login import login_required, login_user, logout_user, current_user
 from werkzeug.exceptions import HTTPException
@@ -233,7 +233,7 @@ def login():
             login_user(auth.User(row["id"], row["email"], row["is_admin"]))
             return redirect(_safe_next(request.args.get("next")) or url_for("collection"))
         error = "Invalid email or password."
-    msgs = get_flashed_messages()
+    msgs = get_flashed_messages(with_categories=True)
     return render_template_string(LOGIN_TEMPLATE, error=error, flashes=msgs), \
         (401 if error else 200)
 
@@ -318,7 +318,7 @@ def _private(resp, status=200):
 @app.route("/account/password", methods=["GET", "POST"])
 @login_required
 def change_password():
-    error = done = None
+    error = None
     if request.method == "POST":
         row = db.get_user_by_id(current_user.id)
         new = request.form.get("new_password", "")
@@ -329,8 +329,11 @@ def change_password():
             error = auth.password_problem(new, request.form.get("confirm_password", ""))
         if not error:
             db.set_password_hash(current_user.id, auth.hash_password(new))
-            done = "Password changed."
-    return render_template_string(PASSWORD_TEMPLATE, error=error, done=done,
+            # Back to the sign-in screen, which proves the new password works.
+            logout_user()
+            flash("Password changed. Sign in with your new password.", "success")
+            return redirect(url_for("login"))
+    return render_template_string(PASSWORD_TEMPLATE, error=error,
                                   user_email=current_user.email), (400 if error else 200)
 
 
@@ -826,6 +829,8 @@ body {
   border-radius: 4px; padding: 11px 13px; margin-bottom: 6px; font-size: 13px; }
 .alt { text-align: center; margin-top: 18px; font-size: 13px; color: #c6b79d; }
 .alt a { color: #c9a568; }
+.notice { background: rgba(40,70,40,.55); border: 1px solid rgba(150,210,150,.45); color: #d3ecd3;
+  border-radius: 4px; padding: 11px 13px; margin-bottom: 6px; font-size: 13px; }
 @media (max-width: 480px) { .wordmark { font-size: 46px; } .lead { font-size: 20px; } }
 """
 
@@ -934,7 +939,7 @@ LOGIN_TEMPLATE = """<!DOCTYPE html>
     <h1 class="wordmark">Love My Bourbons</h1>
     <div class="rule"></div>
     <div class="card">
-      {% for m in flashes %}<div class="banner">{{ m }}</div>{% endfor %}
+      {% for category, m in flashes %}<div class="{{ 'notice' if category == 'success' else 'banner' }}">{{ m }}</div>{% endfor %}
       {% if error %}<div class="banner">{{ error }}</div>{% endif %}
       <form method="post" action="{{ url_for('login') }}">
         <label class="fld">Email</label>
@@ -1032,8 +1037,6 @@ _ACCOUNT_HEAD = """<!DOCTYPE html>
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&display=swap" rel="stylesheet">
 <style>""" + PREMIUM_CSS + """
-.notice { background: rgba(40,70,40,.55); border: 1px solid rgba(150,210,150,.45); color: #d3ecd3;
-  border-radius: 4px; padding: 11px 13px; margin-bottom: 6px; font-size: 13px; }
 .card select { width: 100%; background: #0b0705; color: #e8dcc8; border: 1px solid rgba(201,165,104,.25);
   border-radius: 4px; padding: 13px 12px; font-size: 16px; }
 .link-box { word-break: break-all; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px;
@@ -1059,7 +1062,6 @@ _ACCOUNT_FOOT = """
 
 PASSWORD_TEMPLATE = ("{% set page_title = 'Change password' %}" + _ACCOUNT_HEAD + """
       {% if error %}<div class="banner">{{ error }}</div>{% endif %}
-      {% if done %}<div class="notice">{{ done }}</div>{% endif %}
       <form method="post" action="{{ url_for('change_password') }}">
         <input type="email" name="email" value="{{ user_email }}" autocomplete="username" hidden>
         <label class="fld">Current password</label>
